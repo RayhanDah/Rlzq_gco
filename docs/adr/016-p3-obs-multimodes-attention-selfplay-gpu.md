@@ -33,7 +33,10 @@ Self-play :
 | **b. K « voies » d'adversaires sur le GPU (retenue)** : K instantanés résidents ; chaque arène « passé » tire une voie par épisode, sur le device | Aucune synchro par step ; coût borné | Chaque instantané résident est évalué sur toutes les lignes gelées : surcoût d'inférence ≈ K × 10 % des agents |
 
 ## Mesures
-- Aucune mesure T4 à ce stade ; décision réversible sur la base de P2 (débits et marge du learner ci-dessus).
+- **Sonde T4 P3, 2026-12-01** (`docs/reports/t4_p3_loop.md`, f1611d4, 2 × T4) : boucle complète, trois modes mêlés,
+  learner sur cuda:1 en overlap : **190,6k pas appris/s** (≈ 3,1 fois `long_s0` sur T4) ; 0 NaN, 0 garde. Le learner
+  à attention est devenu le goulot (≈ 4 fois le coût du MLP par échantillon). K = 1 voie : +5 % seulement (K = 4
+  gardé) ; largeur 512 : 73k (256 gardé) ; arènes × 2 : 176k.
 - **Smoke test local, 2026-12-01**, commit 11e80e2, laptop Core Ultra 5 125H, build CPU RocketGPU 1.4.1, learner CPU fp32 :
   `scripts/train_gpu.py --name smoke_p3_cpu_11e80e2 --iters 100 --arenas 1:64,2:32,3:22 --steps 32 --minibatch 16384
   --snapshot-every 10 --refresh-every 5 --checkpoint-every-s 120 --seed 0`. **PASS** : 1 123 200 pas appris en 508 s ;
