@@ -336,3 +336,20 @@ def test_parity_compare_reports_horizon_errors_and_first_diff() -> None:
     b["ball_pos"] = b["ball_pos"][:, :2]
     with pytest.raises(ValueError):
         parity.compare_arrays(a, b, tick_skip=8)
+
+
+def test_probe_p2_part_embeds_src_and_e2e_bench() -> None:
+    src = probe.render_kernel("abc1234", "NvidiaTeslaT4", "p2", 70)
+    ns: dict[str, object] = {"__name__": "probe_under_test"}
+    exec(compile(src, "k.py", "exec"), ns)
+    assert ns["parse_parts"]([], True) == (["p2"], 70 * 60)  # type: ignore[operator]
+    embedded = ns["EMBEDDED"]
+    for rel in (
+        "scripts/bench_gpu_e2e.py",
+        "src/env/gpu_env.py",
+        "src/obs/torch_builder.py",
+        "src/rewards/__init__.py",
+    ):
+        assert rel in embedded  # type: ignore[operator]
+    names = [n for n, _ in ns["P2_CONFIGS"]]  # type: ignore[attr-defined]
+    assert names[0] == "1v1_4096_same" and len(set(names)) == len(names)

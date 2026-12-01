@@ -10,6 +10,8 @@ Parties (`--parts`, ordre conservé) : `rg_cuda` (build + bench RocketGPU CUDA),
 TPU v5e-1 → `!python rlgco_probe.py --parts rocketsim,rg_cpu`.
 Partie `t4` (ADR-015, P0 + P1) : RocketGPU 1.4.1 + correctif maison sm_75, build CUDA, banc 1v1/2v2/3v3, parité CPU ↔
 CUDA ; en dernier, si le budget le permet, compilation de la 1.4.1 sans correctif (diagnostic).
+Partie `p2` (ADR-015) : même build CUDA, archivé dans <WORK>/rocketgpu-cuda-sm75p.tar.gz, puis banc de bout en bout
+`scripts/bench_gpu_e2e.py` (env torch sur RocketGPU CUDA + PPO fp16) sur 1 et 2 T4, en 1v1, 2v2 et 3v3.
 Verdict `ok` : installation et meshes, plus le benchmark RocketSim s'il est demandé. RocketGPU : `ok_rocketgpu`.
 """
 
@@ -93,11 +95,26 @@ def py_versions() -> dict[str, str]:
     return out
 
 
-PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4")
+PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4", "p2")
 RG141 = "506bb8ab02909beedaab4cf6e510e1b59254e197"  # RocketGPU 1.4.1
 RG141_PATCH = "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch"
 T4_ARENAS = (1024, 4096, 16384)
 T4_TEAMS = (1, 2, 3)
+# Configurations du banc P2 : (nom, arguments). Ordre : la plus informative d'abord (le budget peut manquer).
+P2_CONFIGS = (
+    ("1v1_4096_same", "--team-size 1 --envs 4096"),
+    ("1v1_4096_gpu1", "--team-size 1 --envs 4096 --learner-device cuda:1"),
+    ("1v1_4096_overlap", "--team-size 1 --envs 4096 --learner-device cuda:1 --overlap"),
+    ("3v3_4096_overlap", "--team-size 3 --envs 4096 --learner-device cuda:1 --overlap"),
+    ("2v2_4096_overlap", "--team-size 2 --envs 4096 --learner-device cuda:1 --overlap"),
+    ("1v1_16384_overlap", "--team-size 1 --envs 16384 --learner-device cuda:1 --overlap"),
+    ("3v3_16384_overlap", "--team-size 3 --envs 16384 --learner-device cuda:1 --overlap --steps 16"),
+    (
+        "1v1_4096_overlap_w1024",
+        "--team-size 1 --envs 4096 --learner-device cuda:1 --overlap --pi-width 1024 --v-width 1024",
+    ),
+    ("1v1_4096_same_fp32", "--team-size 1 --envs 4096 --amp none"),
+)
 DIAG_MIN_S = 15 * 60  # budget restant minimal pour la compilation diagnostique sans correctif
 CUDA_ARCHS = ("75", "80", "86", "89", "90", "120")  # T4, A100, RTX 30xx, RTX 40xx/L4, H100, RTX 50xx
 CUDA_OBJECT = "CMakeFiles/rocketgpu.dir/src/rocketgpu_cuda.cu.o"
@@ -323,7 +340,47 @@ def main() -> int:
         else:
             res["diag_unpatched_compiles"] = "sauté (budget)"
 
+    def part_p2() -> None:
+        """P2 (ADR-015) : build CUDA sm_75 corrigé, archive réutilisable, banc de bout en bout sur 1 et 2 T4."""
+        if not has_gpu:
+            rg_ok["p2"] = "pas de GPU"
+            return
+        res: dict[str, object] = {"build_cuda": False}
+        rg_ok["p2"] = res
+        patch = APP / RG141_PATCH
+        b141 = f"{build} --sha {RG141} --patch {patch} --src {APP / 'vendor/src/RocketGPU-141'} --jobs {affinity}"
+        if not step("p2_build_cuda", f"{b141} --variant cuda --cuda-arch 75 --suffix sm75p", remaining()):
+            return
+        res["build_cuda"] = True
+        built = APP / "vendor/build/rocketgpu-cuda-sm75p"
+        step("p2_archive", f"tar -czf {WORK / 'rocketgpu-cuda-sm75p.tar.gz'} -C {built} python build_info.json", 120)
+        env = f"RLGCO_COMMIT={COMMIT} ROCKETGPU_PY_DIR={built / 'python'} ROCKETGPU_COLLISION_MESH_DIR={meshes}"
+        # Parité de l'env torch CPU ↔ CUDA (lecture des tuiles, resets device) avant de croire les débits.
+        par = f"{py} {scripts / 'rg_backend_parity.py'}"
+        out = WORK / "parity_env"
+        out.mkdir(parents=True, exist_ok=True)
+        res["env_parity"] = "build CPU en échec"
+        if step("p2_build_cpu", f"{b141} --variant cpu --suffix v141", 600):  # 95 s mesurés (t4_probe_p0p1)
+            cpu_py = APP / "vendor/build/rocketgpu-cpu-v141/python"
+            cpu_env = f"ROCKETGPU_PY_DIR={cpu_py} ROCKETGPU_COLLISION_MESH_DIR={meshes}"
+            res["env_parity"] = "voir env_parity_1v1 et env_parity_3v3"
+            for ts in (1, 3):
+                rec = f"record-env --team-size {ts} --meshes {meshes}"
+                ok_c = step(f"p2_env_cpu_{ts}", f"{cpu_env} {par} {rec} --out {out / f'cpu_{ts}.npz'}", 240)
+                ok_g = step(f"p2_env_cuda_{ts}", f"{env} {par} {rec} --out {out / f'cuda_{ts}.npz'}", 240)
+                if ok_c and ok_g:
+                    cmp_cmd = (
+                        f"{par} compare-env {out / f'cpu_{ts}.npz'} {out / f'cuda_{ts}.npz'} > {out / f'cmp_{ts}.json'}"
+                    )
+                    res[f"env_parity_{ts}v{ts}"] = step(f"p2_env_cmp_{ts}", cmp_cmd, 120)
+        e2e = f"{py} {scripts / 'bench_gpu_e2e.py'} --iters 8 --warmup 2 --out {WORK / 'bench_e2e'}"
+        for name, extra in P2_CONFIGS:
+            step(f"p2_{name}", f"{env} {e2e} {extra}", 300)
+            code = steps[f"p2_{name}"]["code"]
+            res[name] = True if code == 0 else {-1: "expiré", -2: "sauté"}.get(int(code), False)  # type: ignore[call-overload]
+
     runners = {
+        "p2": part_p2,
         "t4": part_t4,
         "cuda_archs": part_cuda_archs,
         "rg_cuda": part_rg_cuda,

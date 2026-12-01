@@ -30,6 +30,8 @@ EMBED = (
     "scripts/build_rocketgpu.py",
     "scripts/rg_backend_parity.py",
     "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch",
+    "scripts/bench_gpu_e2e.py",
+    *sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "src").rglob("*.py")),  # env torch de P2 et dépendances
 )
 ACCELERATORS = {"t4": "NvidiaTeslaT4", "tpu": "TpuV5E8", "cpu": ""}  # "" : session CPU, aucun accélérateur
 TIMEOUT_MARGIN_MIN = 10  # timeout Kaggle = budget interne du kernel + marge
@@ -39,7 +41,15 @@ def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
 
 
-PROBE_PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4")  # miroir de PARTS (probe_kernel.py)
+PROBE_PARTS = (
+    "rg_cuda",
+    "rg_cuda12",
+    "cuda_archs",
+    "rocketsim",
+    "rg_cpu",
+    "t4",
+    "p2",
+)  # miroir de PARTS (probe_kernel.py)
 
 
 def render_kernel(commit: str, accelerator: str, parts: str = "", budget_min: int = 40) -> str:
