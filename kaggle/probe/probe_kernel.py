@@ -119,13 +119,15 @@ P2_CONFIGS = (
 # Mélange par défaut : nombres d'agents égaux par mode (2 048 × 2, 1 024 × 4, 683 × 6). Ordre : la plus informative
 # d'abord ; chaque config a un plafond d'itérations et de temps.
 P3_MIX = "--arenas 1:2048,2:1024,3:683"
-P3_CONFIGS = (
+P3_RESUME = "--name resume_cuda --arenas 1:256,2:128,3:86 --learner-device cuda:1 --overlap --iters 6"
+P3_CONFIGS = (  # learner allégé par défaut (ADR-016 D8) ; `--name` en fin d'arguments remplace le nom de l'étape
     ("mix_overlap", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 40"),
-    ("mix_same", f"{P3_MIX} --iters 25"),
     ("1v1_4096_overlap", "--arenas 1:4096,2:0,3:0 --learner-device cuda:1 --overlap --iters 40"),
-    ("mix_overlap_lanes1", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 30 --n-lanes 1"),
-    ("mix_overlap_w512", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 25 --width 512"),
     ("mix2x_overlap", "--arenas 1:4096,2:2048,3:1366 --learner-device cuda:1 --overlap --iters 25"),
+    ("mix_overlap_tok64", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 30 --tok-width 64"),
+    # Reprise sur CUDA (générateur device, arènes remises au kickoff) : même run, deuxième lancement.
+    ("resume_a", f"{P3_RESUME} --checkpoint-every-s 0"),
+    ("resume_b", f"{P3_RESUME} --checkpoint-every-s 0"),
 )
 # Sonde P3l (ADR-016 D8) : learner seul sur cuda:1, lot synthétique au format P3 (aucun build RocketGPU).
 P3L_CONFIGS = (
