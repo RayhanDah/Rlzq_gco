@@ -22,7 +22,12 @@ fait ≈ 60,6–61,5k appris/s au mur (ADR-014, jours 1 et 2). Le CPU est le gou
 | **D. Pile maison « tout sur GPU » (retenue, sous réserve P0–P2)** : RocketGPU CUDA corrigé pour sm_75, obs, actions, récompense GCO et inférence sur le GPU ; learner PPO torch fp16 | Seule option qui sort du plafond CPU de Kaggle ; MIT ; réutilise notre env batché, nos tests, notre relais | Dépend d'un correctif NVVM non vérifié ; débit T4 inconnu ; plus de code CUDA à maintenir |
 
 ## Mesures
-Aucune nouvelle à ce jour. Ordres de grandeur **estimés, non mesurés** :
+- **P0 et P1 faits le 2026-12-01** (`docs/reports/t4_probe_p0p1.md`, commit 76d4778, Kaggle T4, une seule T4) : build
+  sm_75 réussi avec notre correctif, échec sans ; simulation seule 343,9k env-steps/s en 1v1 (4 096 arènes, ≈ 6,2 fois la
+  sim CPU sur T4) et 1,08M pas agents/s en 3v3 (16 384 arènes) ; CPU ↔ CUDA identiques au bit près sur 10 s en 1v1 et 3v3.
+  Le critère de révision (« moins de 2 fois le débit actuel ») n'est pas déclenché pour la sim ; le débit de bout en bout
+  reste à mesurer (P2).
+- Estimation d'avant la mesure, gardée pour mémoire (**estimé, non mesuré**) :
 - RocketGPU CUDA : 4,47M arena-ticks/s à 1 024 arènes sur RTX 5090 (README). Une T4 a environ 10 fois moins de calcul
   fp32 : de l'ordre de 0,3 à 1M arena-ticks/s, soit 40 à 120k arena-steps/s à tick_skip 8, et 2 à 6 fois plus de
   pas agents en 2v2 et 3v3. Fourchette à remplacer par la mesure P1.
