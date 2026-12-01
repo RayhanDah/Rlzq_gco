@@ -1,6 +1,6 @@
 # ADR-015 — Pivot : GCO multi-modes (1v1, 2v2, 3v3), entraînement « tout sur GPU » sur Kaggle T4
 
-- Statut : proposé (orientation utilisateur du 2026-12-01 ; architecture à confirmer par les mesures P0–P2)
+- Statut : proposé (orientation utilisateur du 2026-12-01 ; P0–P2 mesurés le 2026-12-01, architecture D confirmée par la mesure ; G4 avant le run long)
 - Date : 2026-12-01
 - Décideurs : utilisateur (orientation), agent principal
 
@@ -25,8 +25,12 @@ fait ≈ 60,6–61,5k appris/s au mur (ADR-014, jours 1 et 2). Le CPU est le gou
 - **P0 et P1 faits le 2026-12-01** (`docs/reports/t4_probe_p0p1.md`, commit 76d4778, Kaggle T4, une seule T4) : build
   sm_75 réussi avec notre correctif, échec sans ; simulation seule 343,9k env-steps/s en 1v1 (4 096 arènes, ≈ 6,2 fois la
   sim CPU sur T4) et 1,08M pas agents/s en 3v3 (16 384 arènes) ; CPU ↔ CUDA identiques au bit près sur 10 s en 1v1 et 3v3.
-  Le critère de révision (« moins de 2 fois le débit actuel ») n'est pas déclenché pour la sim ; le débit de bout en bout
-  reste à mesurer (P2).
+  Le critère de révision (« moins de 2 fois le débit actuel ») n'est pas déclenché pour la sim.
+- **P2 fait le 2026-12-01** (`docs/reports/t4_p2_e2e.md`, commit 8fcf41a, Kaggle 2 × T4) : env « tout GPU » CUDA identique
+  à l'env CPU (obs ≤ 4,8e-7, mêmes buts, récompenses et resets, 1v1 et 3v3 sur 40 s) ; bout en bout PPO fp16, sim sur
+  cuda:0 et learner sur cuda:1 en overlap : **472k pas agents/s en 1v1** (4 096 arènes, ≈ 6,7 fois les 70,5k de la pile
+  actuelle sur T4), 581k en 2v2, 607k en 3v3, 753k en 3v3 à 16 384 arènes. Bancs courts (6 itérations, une graine).
+  Critère de révision non déclenché. La collecte est le goulot ; fp16 rend le learner 3,9 fois plus rapide que fp32.
 - Estimation d'avant la mesure, gardée pour mémoire (**estimé, non mesuré**) :
 - RocketGPU CUDA : 4,47M arena-ticks/s à 1 024 arènes sur RTX 5090 (README). Une T4 a environ 10 fois moins de calcul
   fp32 : de l'ordre de 0,3 à 1M arena-ticks/s, soit 40 à 120k arena-steps/s à tick_skip 8, et 2 à 6 fois plus de
@@ -49,7 +53,8 @@ fait ≈ 60,6–61,5k appris/s au mur (ADR-014, jours 1 et 2). Le CPU est le gou
    - **P1** : banc sim CUDA sur T4 (arènes 256 → 16 384 ; 1v1, 2v2, 3v3) et test de parité RocketGPU CUDA / RocketSim
      sur des épisodes complets. Fin : débit mesuré et écart de physique borné.
    - **P2** : banc de bout en bout (collecte + learner fp16) sur 1 puis 2 T4 ; comparaison à la pile actuelle sur la même
-     session. Fin : choix de la répartition des GPU, chiffré.
+     session. Fin : choix de la répartition des GPU, chiffré. **Fait** : sim et collecte sur cuda:0, learner sur cuda:1 en
+     overlap (+33 % sur une seule T4) ; second collecteur sur cuda:1 à mesurer en P3.
    - **P3** : obs multi-modes, politique à attention, self-play à vivier ; tests unitaires et smoke test 1M.
    - **P4** : gate **G4** (GO utilisateur) avant tout run long multi-modes.
    - **P5** : éval RLBot v5 contre Nexto/Necto puis les autres bots disponibles (SPRT, en tête-à-tête et en 2v2/3v3).
