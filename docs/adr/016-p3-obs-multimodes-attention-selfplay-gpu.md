@@ -134,6 +134,36 @@ La spec retient H-GCO-std (§2.3 : p_kick = 0,2 annealé vers ≥ 0,8, états g�
 d'ADR-015 et ce code sont **GCO-S** (kickoffs seuls), comme `long_s0` (ADR-014). Choix à confirmer explicitement à G4 ;
 les états génériques demanderaient un setter device (`set_states`) non écrit à ce jour.
 
+### D8. Learner allégé (mesuré, sonde P3l)
+Le learner à attention était le goulot de la boucle sur T4. Les nouvelles valeurs par défaut sont `tok_width` = 128
+(encodeur de jetons de π et V) et `value_width` = 128 (largeur de V, dont l'encodeur de jetons prend
+min(tok_width, value_width)). La politique garde la largeur 256. `torch.compile` reste désactivé, faute de gain sur le
+réseau de base.
+
+**Mesure, 2026-12-01.** Commande `kaggle_probe.py --parts p3l`, commit 05d2171, une T4 (cuda:1). Lot synthétique au
+format du mélange P3 : 12 290 agents × 32 steps, 90 % appris. Mêmes réglages qu'à P3 : 2 époques, minibatch 65 536,
+fp16. Valeurs : médiane de 6 mises à jour, après 2 de chauffe.
+
+| Variante | Mise à jour (s) | Gain |
+|---|---|---|
+| base (256 / 256 / 256) | 1,851 | — |
+| V 128 | 1,334 | −28 % |
+| jetons 128 | 1,604 | −13 % |
+| **jetons 128 + V 128 (retenue)** | **1,243** | **−33 %** |
+| jetons 64 + V 128 | 1,138 | −39 % |
+| base + compile | 1,853 | 0 |
+| jetons 128 + V 128 + compile | 1,109 | −11 % de plus, non retenu (gain absent sur la base, risque) |
+| base, 1 époque | 1,035 | change l'algorithme (§2 : 2 époques) |
+| base, minibatch 131 072 | 2,028 | plus lent |
+
+Avec la variante retenue, le learner (1,24 s) passe sous le temps de collecte du mélange (1,60 s à P3).
+
+**Débit attendu de la boucle (estimé, non mesuré)** :
+- borne basse ≈ 221k pas appris/s (353 888 par itération, en 1,60 s de collecte) ;
+- la collecte elle-même allège aussi son inférence.
+
+À confirmer par un passage de la boucle sur T4.
+
 ### Valeurs sans mesure
 K = 4 voies, `past_fraction` = 0,2, `refresh_every` = 10, largeur 256 : **estimé, non mesuré** sur T4 ; la sonde P3
 (`kaggle_probe.py --parts p3`) mesure le débit de la boucle complète, avec et sans K = 1 et en largeur 512.

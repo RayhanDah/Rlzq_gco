@@ -38,8 +38,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--arenas", type=parse_arenas, default="1:1024,2:512,3:342")
     p.add_argument("--steps", type=int, default=32)
     p.add_argument("--width", type=int, default=256)
-    p.add_argument("--tok-width", type=int, default=256)
-    p.add_argument("--value-width", type=int, default=256)
+    p.add_argument("--tok-width", type=int, default=128)  # ADR-016 D8
+    p.add_argument("--value-width", type=int, default=128)  # ADR-016 D8
     p.add_argument("--compile", action="store_true")
     p.add_argument("--minibatch", type=int, default=65_536)
     p.add_argument("--epochs", type=int, default=2)

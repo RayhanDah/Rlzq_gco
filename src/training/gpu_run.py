@@ -45,8 +45,8 @@ class GpuTrainConfig:
     no_touch_s: float = 20.0  # spec §2.2
     width: int = 256  # ADR-016 D2
     heads: int = 4
-    tok_width: int = 256  # encodeur de jetons (π et V) ; allègement du learner (ADR-016 D8)
-    value_width: int = 256  # largeur de V ; allègement du learner (ADR-016 D8)
+    tok_width: int = 128  # encodeur de jetons (π et V), ADR-016 D8 : mesuré sur T4 (t4_p3_loop.md, sonde P3l)
+    value_width: int = 128  # largeur de V, ADR-016 D8 : learner 1,85 s -> 1,24 s par mise à jour (mélange P3)
     compile: bool = False  # torch.compile des passes du learner
     amp: bool = True
     learner_device: str = "same"  # "same" ou "cuda:1"

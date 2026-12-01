@@ -166,3 +166,14 @@ def test_first_checkpoint_is_written_before_learning(sim_ok: None, tmp_path: Pat
     assert [r.iteration for r in refs] == [0, 1]
     first = CheckpointManager.load(refs[0].path)
     assert first["learner"]["version"] == 0
+
+
+def test_light_learner_widths_are_consistent_across_policy_copies(sim_ok: None) -> None:
+    cfg = dataclasses.replace(_cfg(1), width=32, tok_width=16, value_width=16)
+    col, learner, sp = build(cfg, GpuEnv)
+    assert learner.policy.tok_width == 16 and learner.value.width == 16 and learner.value.tok_width == 16
+    col.sync_weights(learner.policy, 0)  # zip strict : mêmes formes
+    for lane in sp.lanes:
+        lane.load_state_dict(learner.policy.state_dict())  # strict
+    b = col.collect()
+    assert learner.update(b)["n_samples"] > 0
