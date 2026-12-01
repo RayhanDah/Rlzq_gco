@@ -33,8 +33,13 @@ Self-play :
 | **b. K « voies » d'adversaires sur le GPU (retenue)** : K instantanés résidents ; chaque arène « passé » tire une voie par épisode, sur le device | Aucune synchro par step ; coût borné | Chaque instantané résident est évalué sur toutes les lignes gelées : surcoût d'inférence ≈ K × 10 % des agents |
 
 ## Mesures
-- Aucune nouvelle à ce stade. Décision réversible sur la base de P2 (débits et marge du learner ci-dessus).
-- Le smoke test local et une sonde T4 du coût de la politique à attention sont des critères de fin de P3.
+- Aucune mesure T4 à ce stade ; décision réversible sur la base de P2 (débits et marge du learner ci-dessus).
+- **Smoke test local, 2026-12-01**, commit 11e80e2, laptop Core Ultra 5 125H, build CPU RocketGPU 1.4.1, learner CPU fp32 :
+  `scripts/train_gpu.py --name smoke_p3_cpu_11e80e2 --iters 100 --arenas 1:64,2:32,3:22 --steps 32 --minibatch 16384
+  --snapshot-every 10 --refresh-every 5 --checkpoint-every-s 120 --seed 0`. **PASS** : 1 123 200 pas appris en 508 s ;
+  0 valeur non finie, 0 garde ; entropie 4,45–4,50 ; 32 buts, 1 043 troncatures no-touch, 1 211 fins d'épisode ;
+  167 épisodes contre le passé, pool de 11 instantanés ; checkpoints écrits (dont la fin). Débit CPU sans intérêt pour
+  Kaggle (médiane 2,3k pas appris/s) : la mesure T4 est la sonde P3.
 
 ## Décision
 ### D1. Observation v2 (`OBS_SCHEMA_VERSION = 2`), plate, 265 valeurs
