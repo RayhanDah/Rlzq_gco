@@ -45,3 +45,16 @@ modifiant les appels `__builtin_assume_aligned`. RocketGPU 1.4.1 en contient 5 (
 - https://github.com/ConnorJosephDavies/GigaLearnGPU (README, PATCHES.md, LICENSE.md)
 - https://github.com/AverageCoderx/NitroLearn · https://nitrolearn.net/
 - https://github.com/VirxEC/rlgymppo_rs · https://github.com/SentientPlatypus/indococo-ppo · https://github.com/VirxEC/rlgym_rs
+
+## Mesures locales, RocketGPU 1.4.1 + correctif sm_75 (build CPU) — 2026-12-01
+Laptop Zenbook 14 (Core Ultra 5 125H, 16 Go), build `scripts/build_rocketgpu.py --sha 506bb8a… --patch
+kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch --suffix v141` (g++ MinGW, -march=native, sans PGO),
+commit de base 220c0ca + diff de la sonde T4. Le correctif ne touche que du code `__CUDA_ARCH__` : le build CPU est celui
+de l'amont.
+- Banc `benchmark_sim.py --engine rocketgpu --arenas 1024 --seconds 5 --team-size {1,2,3}`, seed 0, un passage de 5 s
+  (bruité) : 1v1 251k env-steps/s (503k pas agents/s) ; 2v2 99k (396k) ; 3v3 72k (433k). Pour mémoire, f0508a1 PGO ≈ 198k
+  en 1v1 (ADR-001, M1c, autres réglages) : comparaison à refaire à réglages égaux.
+- Parité RocketSim 2.2.1 ↔ RocketGPU 1.4.1 CPU (`pytest tests/integration/test_physics_parity.py`, même environnement) :
+  84 réussis, 2 xfail connus (frein au sol avec boost), **1 échec nouveau** : `test_contact_scenarios[hit_fast_offset]`
+  (écart 8,3 contre une tolérance de 3,2). L'écart n'existait pas à f0508a1 ; à analyser avant P3.
+- Déterminisme CPU : `rg_backend_parity.py` enregistré deux fois en 3v3 (64 arènes, 150 steps) → écart nul partout.

@@ -6,10 +6,11 @@ Les workers démarrent ensemble (barrière) et le débit est calculé sur la fen
 Au-delà du nombre de cœurs logiques, la mesure est en sursouscription volontaire (le JSON donne `cpu_count`).
 Unités rapportées :
 - env-steps/s : steps d'arène (1 step = tick_skip ticks) ;
-- agent-steps/s = 2 × env-steps/s en 1v1 self-play (les deux voitures produisent de l'expérience) ;
+- agent-steps/s = 2 × taille d'équipe × env-steps/s en self-play (toutes les voitures produisent de l'expérience) ;
 - ticks/s = env-steps/s × tick_skip.
 
 Usage : python scripts/benchmark_sim.py --procs 1,2,4,8 --seconds 20 [--arenas 4] [--tick-skip 8] [--engine multi_step]
+        [--team-size 1|2|3]   (2v2 et 3v3 : moteur rocketgpu seulement)
 Écrit un JSON dans runs/bench/ (commit, matériel, date, arguments, résultats) et l'affiche.
 """
 
@@ -42,12 +43,17 @@ def _init_worker(barrier: Any) -> None:
     _BARRIER = barrier
 
 
-def worker(args: tuple[int, float, int, int, float, str, str]) -> dict[str, float]:
-    seed, seconds, n_arenas, tick_skip, episode_s, mesh_dir, engine = args
+def worker(args: tuple[Any, ...]) -> dict[str, float]:
+    seed, seconds, n_arenas, tick_skip, episode_s, mesh_dir, engine, *rest = args
+    team_size = int(rest[0]) if rest else 1
     if engine not in ENGINES:
         raise ValueError(f"engine inconnu : {engine}")
+    if team_size not in (1, 2, 3):
+        raise ValueError(f"taille d'équipe invalide : {team_size}")
     if engine == "rocketgpu":
-        return worker_rocketgpu(seed, seconds, n_arenas, tick_skip, episode_s, mesh_dir)
+        return worker_rocketgpu(seed, seconds, n_arenas, tick_skip, episode_s, mesh_dir, team_size)
+    if team_size != 1:
+        raise ValueError("2v2 et 3v3 : moteur rocketgpu seulement")
     import numpy as np
     import RocketSim as rs
 
@@ -126,20 +132,22 @@ def _import_rocketgpu() -> tuple[Any, Any]:
 
 
 def worker_rocketgpu(
-    seed: int, seconds: float, n_envs: int, tick_skip: int, episode_s: float, mesh_dir: str
+    seed: int, seconds: float, n_envs: int, tick_skip: int, episode_s: float, mesh_dir: str, team_size: int = 1
 ) -> dict[str, float]:
-    """Même charge que `worker` (1v1, contrôles aléatoires tenus `tick_skip` ticks, reset au but ou au timeout),
-    mais en un appel batché : contrôles en tableau numpy, états lus par vue numpy, sans objet Python par voiture."""
+    """Même charge que `worker` (contrôles aléatoires tenus `tick_skip` ticks, reset au but ou au timeout), en
+    `team_size` contre `team_size`, mais en un appel batché : contrôles en tableau numpy, états lus par vue numpy,
+    sans objet Python par voiture."""
     import numpy as np
 
     os.environ["ROCKETGPU_COLLISION_MESH_DIR"] = str(Path(mesh_dir).resolve())
     rg, views = _import_rocketgpu()
     cfg = rg.SimConfig()
     cfg.env_count = n_envs
-    cfg.max_cars_per_env = 2
+    cars_per_env = 2 * team_size
+    cfg.max_cars_per_env = cars_per_env
     sim = rg.BatchSim(cfg)
-    sim.set_env_car_count([2] * n_envs)
-    sim.set_teams([rg.Team.Blue, rg.Team.Orange] * n_envs)
+    sim.set_env_car_count([cars_per_env] * n_envs)
+    sim.set_teams(([rg.Team.Blue] * team_size + [rg.Team.Orange] * team_size) * n_envs)
     sim.reset_to_kickoff(seed + 1)
     commands = [rg.EnvCommand() for _ in range(n_envs)]
     max_ticks = int(episode_s * 120)
@@ -290,7 +298,7 @@ def _rocketgpu_cuda_loop(
     }
 
 
-def aggregate(results: list[dict[str, float]], tick_skip: int) -> dict[str, float]:
+def aggregate(results: list[dict[str, float]], tick_skip: int, cars_per_env: int = 2) -> dict[str, float]:
     """Somme des steps divisée par la fenêtre réelle d'exécution : max(fin) - min(début).
 
     Sans horodatages (ancien format), retombe sur la durée du worker le plus lent.
@@ -305,7 +313,7 @@ def aggregate(results: list[dict[str, float]], tick_skip: int) -> dict[str, floa
         "env_steps": steps,
         "wall_s": round(wall, 3),
         "env_sps": round(env_sps, 1),
-        "agent_sps": round(2 * env_sps, 1),
+        "agent_sps": round(cars_per_env * env_sps, 1),
         "ticks_per_s": round(env_sps * tick_skip, 1),
         "goals": sum(r["goals"] for r in results),
         "min_car_z": min(r["min_car_z"] for r in results),
@@ -354,10 +362,14 @@ def main() -> int:
     ap.add_argument("--tick-skip", type=int, default=8)
     ap.add_argument("--episode-s", type=float, default=300.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--team-size", type=int, choices=(1, 2, 3), default=1, help="1v1, 2v2, 3v3 (rocketgpu)")
     ap.add_argument("--meshes", default=os.environ.get("RS_COLLISION_MESHES", str(DEFAULT_MESHES)))
     ap.add_argument("--out", type=Path, default=ROOT / "runs" / "bench")
     args = ap.parse_args()
 
+    if args.team_size != 1 and args.engine != "rocketgpu":
+        print("--team-size 2 ou 3 : moteur rocketgpu seulement", file=sys.stderr)
+        return 2
     if not (Path(args.meshes) / "soccar").is_dir():
         print(f"meshes absents : {args.meshes} (lancer scripts/fetch_meshes.py)", file=sys.stderr)
         return 1
@@ -371,7 +383,7 @@ def main() -> int:
         "results": [],
     }
     for n in [int(x) for x in args.procs.split(",")]:
-        base = (args.seconds, args.arenas, args.tick_skip, args.episode_s, args.meshes, args.engine)
+        base = (args.seconds, args.arenas, args.tick_skip, args.episode_s, args.meshes, args.engine, args.team_size)
         jobs = [(args.seed + k, *base) for k in range(n)]
         if n == 1:
             res = [worker(jobs[0])]
@@ -379,7 +391,7 @@ def main() -> int:
             ctx = mp.get_context("spawn")
             with ctx.Pool(n, initializer=_init_worker, initargs=(ctx.Barrier(n),)) as pool:
                 res = pool.map(worker, jobs)
-        row = {"procs": n, **aggregate(res, args.tick_skip)}
+        row = {"procs": n, "team_size": args.team_size, **aggregate(res, args.tick_skip, 2 * args.team_size)}
         report["results"].append(row)
         print(json.dumps(row), flush=True)
         if row["min_car_z"] < -100:

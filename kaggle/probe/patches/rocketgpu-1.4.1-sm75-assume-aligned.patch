@@ -1,0 +1,39 @@
+diff --git a/include/rocketgpu/detail/step/arena_ball.hpp b/include/rocketgpu/detail/step/arena_ball.hpp
+index 3470548..7a2a2c1 100644
+--- a/include/rocketgpu/detail/step/arena_ball.hpp
++++ b/include/rocketgpu/detail/step/arena_ball.hpp
+@@ -1577,7 +1577,7 @@ ROCKETGPU_HD BallWorldStageKey MakeBallWorldStageKey(const BallState& ball, cons
+ ROCKETGPU_HD bool BallWorldStageKeyEqual(const BallWorldStageKey& a, const BallWorldStageKey& b) {
+     const unsigned char* wa = reinterpret_cast<const unsigned char*>(&a);
+     const unsigned char* wb = reinterpret_cast<const unsigned char*>(&b);
+-#if defined(__CUDA_ARCH__)
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000  // RL-GCO : NVVM < sm_100 rejette ces casts (sm_75)
+     wa = static_cast<const unsigned char*>(__builtin_assume_aligned(wa, 4));
+     wb = static_cast<const unsigned char*>(__builtin_assume_aligned(wb, 4));
+ #endif
+diff --git a/include/rocketgpu/detail/step/arena_geometry.hpp b/include/rocketgpu/detail/step/arena_geometry.hpp
+index 09241a5..9ba91be 100644
+--- a/include/rocketgpu/detail/step/arena_geometry.hpp
++++ b/include/rocketgpu/detail/step/arena_geometry.hpp
+@@ -4108,7 +4108,7 @@ ROCKETGPU_HD void BulletSweepCopyStatics(BulletSweepHistory& h, const BulletSwee
+         constexpr size_t end = offsetof(BulletSweepHistory, sap_static_id) + sizeof(BulletSweepHistory::sap_static_id);
+         constexpr int words = static_cast<int>(end / sizeof(Words));
+         static_assert(words * sizeof(Words) >= offsetof(BulletSweepHistory, sap_static_id), "tail is static ids");
+-#if defined(__CUDA_ARCH__)
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000  // RL-GCO : NVVM < sm_100 rejette ces casts (sm_75)
+         const auto* src = static_cast<const unsigned char*>(__builtin_assume_aligned(&s, 16));
+         auto* dst = static_cast<unsigned char*>(__builtin_assume_aligned(&h, 16));
+ #else
+diff --git a/include/rocketgpu/detail/step/env_step.hpp b/include/rocketgpu/detail/step/env_step.hpp
+index 29d60d8..468c375 100644
+--- a/include/rocketgpu/detail/step/env_step.hpp
++++ b/include/rocketgpu/detail/step/env_step.hpp
+@@ -3594,7 +3594,7 @@ ROCKETGPU_HD void CopyCarWorldRow(T& dst, const T& src) {
+     if (&dst == &src) {
+         return;
+     }
+-#if defined(__CUDA_ARCH__)
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000  // RL-GCO : NVVM < sm_100 rejette ces casts (sm_75)
+     memcpy(__builtin_assume_aligned(&dst, 16), __builtin_assume_aligned(&src, 16), sizeof(T));
+ #else
+     memcpy(&dst, &src, sizeof(T));

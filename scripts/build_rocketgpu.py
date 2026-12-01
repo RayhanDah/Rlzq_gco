@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO_URL = "https://github.com/thecosmicskye/RocketGPU.git"
 PINNED_SHA = "f0508a184829d1cb32522e3e37debe5c1bcd895d"  # 2026-11-08, « Update README », inspecté le 2026-11-10
+SHA_1_4_1 = "506bb8ab02909beedaab4cf6e510e1b59254e197"  # « RocketGPU 1.4.1 », 2026-11-17 (ADR-015, sonde P0/P1)
 CUDA_OBJECT = "CMakeFiles/rocketgpu.dir/src/rocketgpu_cuda.cu.o"  # cible Ninja de l'objet CUDA
 PGO_TRAIN = ("--procs", "1", "--arenas", "256", "--engine", "rocketgpu", "--seconds", "30")
 
@@ -117,7 +118,14 @@ def run(cmd: list[str], env: dict[str, str] | None = None) -> None:
     subprocess.run(cmd, check=True, env=env)
 
 
-def ensure_source(src: Path, sha: str) -> None:
+def patch_applied(src: Path, patch: Path) -> bool:
+    """Vrai si `patch` est déjà appliqué tel quel (l'inverse s'applique proprement)."""
+    rev = ["git", "-C", str(src), "apply", "--reverse", "--check", str(patch.resolve())]
+    return subprocess.run(rev, capture_output=True).returncode == 0
+
+
+def ensure_source(src: Path, sha: str, patch: Path | None = None) -> None:
+    """Clone au commit `sha`, puis applique `patch` (correctif maison) ; une source modifiée autrement est refusée."""
     if not (src / ".git").exists():
         src.parent.mkdir(parents=True, exist_ok=True)
         run(["git", "clone", "--quiet", REPO_URL, str(src)])
@@ -127,7 +135,11 @@ def ensure_source(src: Path, sha: str) -> None:
         run(["git", "-C", str(src), "checkout", "--quiet", "--detach", sha])
     dirty = subprocess.run(["git", "-C", str(src), "status", "--porcelain"], capture_output=True, text=True, check=True)
     if dirty.stdout.strip():
+        if patch is not None and patch_applied(src, patch):
+            return
         raise SystemExit(f"source RocketGPU modifiée localement : {src}")
+    if patch is not None:
+        run(["git", "-C", str(src), "apply", str(patch.resolve())])
 
 
 def configure_and_build(args: list[str], build: Path, jobs: int, target: str | None = None) -> None:
@@ -152,13 +164,16 @@ def main() -> int:
     ap.add_argument("--nvcc", help="CUDA : nvcc explicite (ex. /usr/local/cuda-12.9/bin/nvcc), sinon recherche auto")
     ap.add_argument("--suffix", default="", help="suffixe du dossier de build (ex. cu12 → rocketgpu-cuda-cu12)")
     ap.add_argument("--cuda-arch", help="CUDA : architecture unique (ex. 75) ; défaut : détection nvidia-smi")
+    ap.add_argument(
+        "--patch", type=Path, help="correctif git appliqué après le checkout (ex. kaggle/probe/patches/...)"
+    )
     ap.add_argument("--target", help="cible Ninja seule, ex. " + CUDA_OBJECT + " (compilation sans module)")
     a = ap.parse_args()
 
     if a.target and a.pgo:
         print("--target incompatible avec --pgo", file=sys.stderr)
         return 2
-    ensure_source(a.src, a.sha)
+    ensure_source(a.src, a.sha, a.patch)
     windows = os.name == "nt"
     name = build_name(a.variant, a.pgo, a.portable, a.suffix)
     build = a.out / name
@@ -203,13 +218,25 @@ def main() -> int:
 
     py_dir = build / "python"
     if a.target:
-        print(json.dumps({"sha": a.sha, "target": a.target, "cuda_arch": a.cuda_arch, "nvcc": nvcc, "ok": True}))
+        print(
+            json.dumps(
+                {
+                    "sha": a.sha,
+                    "patch": str(a.patch or ""),
+                    "target": a.target,
+                    "cuda_arch": a.cuda_arch,
+                    "nvcc": nvcc,
+                    "ok": True,
+                }
+            )
+        )
         return 0
     if not any(py_dir.glob("rocketgpu_py*")):
         print(f"module rocketgpu_py absent de {py_dir}", file=sys.stderr)
         return 1
     info = {
         "sha": a.sha,
+        "patch": str(a.patch or ""),
         "variant": a.variant,
         "pgo": a.pgo,
         "portable": a.portable,

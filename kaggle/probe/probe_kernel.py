@@ -8,6 +8,8 @@ Parties (`--parts`, ordre conservé) : `rg_cuda` (build + bench RocketGPU CUDA),
 `rg_cpu` (build + bench RocketGPU CPU). Défaut : `rg_cuda,rocketsim,rg_cpu` si un GPU est visible, sinon
 `rocketsim,rg_cpu`. Exemples Colab : T4 → `!python rlgco_probe.py --parts rg_cuda` ;
 TPU v5e-1 → `!python rlgco_probe.py --parts rocketsim,rg_cpu`.
+Partie `t4` (ADR-015, P0 + P1) : RocketGPU 1.4.1 + correctif maison sm_75, build CUDA, banc 1v1/2v2/3v3, parité CPU ↔
+CUDA ; en dernier, si le budget le permet, compilation de la 1.4.1 sans correctif (diagnostic).
 Verdict `ok` : installation et meshes, plus le benchmark RocketSim s'il est demandé. RocketGPU : `ok_rocketgpu`.
 """
 
@@ -91,10 +93,16 @@ def py_versions() -> dict[str, str]:
     return out
 
 
-PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu")
+PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4")
+RG141 = "506bb8ab02909beedaab4cf6e510e1b59254e197"  # RocketGPU 1.4.1
+RG141_PATCH = "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch"
+T4_ARENAS = (1024, 4096, 16384)
+T4_TEAMS = (1, 2, 3)
+DIAG_MIN_S = 15 * 60  # budget restant minimal pour la compilation diagnostique sans correctif
 CUDA_ARCHS = ("75", "80", "86", "89", "90", "120")  # T4, A100, RTX 30xx, RTX 40xx/L4, H100, RTX 50xx
 CUDA_OBJECT = "CMakeFiles/rocketgpu.dir/src/rocketgpu_cuda.cu.o"
 DEFAULT_PARTS = "__PARTS__"  # remplacé au build (kaggle_probe.py --parts) ; un kernel Kaggle ne reçoit pas d'arguments
+DEFAULT_BUDGET_MIN = 40  # remplacé au build (kaggle_probe.py --budget-min)
 CUDA12 = "12.9"
 CUDA12_INSTALL = (
     "wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb"
@@ -112,7 +120,7 @@ def parse_parts(argv: list[str], has_gpu: bool) -> tuple[list[str], int]:
     default = DEFAULT_PARTS if DEFAULT_PARTS != "__PARTS__" else "auto"
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", default=default, help=f"auto ou liste parmi {','.join(PARTS)}")
-    ap.add_argument("--budget-min", type=int, default=40)
+    ap.add_argument("--budget-min", type=int, default=DEFAULT_BUDGET_MIN)
     a = ap.parse_args(argv)
     if a.parts == "auto":
         parts = ["rg_cuda", "rocketsim", "rg_cpu"] if has_gpu else ["rocketsim", "rg_cpu"]  # rg_cuda12 : sur demande
@@ -256,7 +264,67 @@ def main() -> int:
             )
             results[f"sm_{arch}"] = step(f"compile_cuda12_sm{arch}", cmd, 900)
 
+    def part_t4() -> None:
+        """P0 + P1 (ADR-015) : build CUDA sm_75 de RocketGPU 1.4.1 corrigé, banc multi-modes, parité CPU ↔ CUDA."""
+        if not has_gpu:
+            rg_ok["t4"] = "pas de GPU"
+            return
+        res: dict[str, object] = {"build_cuda": False}
+        rg_ok["t4"] = res
+        patch = APP / RG141_PATCH
+        b141 = f"{build} --sha {RG141} --patch {patch} --src {APP / 'vendor/src/RocketGPU-141'} --jobs {affinity}"
+        if not step("t4_build_cuda", f"{b141} --variant cuda --cuda-arch 75 --suffix sm75p", remaining()):
+            return
+        res["build_cuda"] = True
+        cuda_env = f"ROCKETGPU_PY_DIR={APP / 'vendor/build/rocketgpu-cuda-sm75p/python'}"
+
+        def outcome(name: str) -> object:
+            """True / False (échec réel) / "expiré" / "sauté" : un timeout ne se lit pas comme un échec."""
+            code = steps[name]["code"]
+            return True if code == 0 else {-1: "expiré", -2: "sauté"}.get(code, False)
+
+        # Parité d'abord (petite charge) : un banc 16 384 arènes qui sature la T4 ne doit pas la priver de budget.
+        par = f"{py} {scripts / 'rg_backend_parity.py'}"
+        out = WORK / "parity"
+        out.mkdir(parents=True, exist_ok=True)
+        for ts in (1, 3):
+            res[f"parity_{ts}v{ts}"] = "non tenté"
+        if step("t4_build_cpu", f"{b141} --variant cpu --suffix v141", remaining()):
+            cpu_env = f"ROCKETGPU_PY_DIR={APP / 'vendor/build/rocketgpu-cpu-v141/python'}"
+            for ts in (1, 3):
+                rec = f"record --team-size {ts} --meshes {meshes}"
+                ok_c = step(f"t4_parity_cpu_{ts}", f"{cpu_env} {par} {rec} --out {out / f'cpu_{ts}.npz'}", 300)
+                ok_g = step(f"t4_parity_cuda_{ts}", f"{cuda_env} {par} {rec} --out {out / f'cuda_{ts}.npz'}", 300)
+                res[f"parity_{ts}v{ts}"] = False
+                if ok_c and ok_g:
+                    cmp_cmd = (
+                        f"{par} compare {out / f'cpu_{ts}.npz'} {out / f'cuda_{ts}.npz'} > {out / f'cmp_{ts}.json'}"
+                    )
+                    step(f"t4_parity_cmp_{ts}", cmp_cmd, 120)
+                    res[f"parity_{ts}v{ts}"] = outcome(f"t4_parity_cmp_{ts}")
+        else:
+            res["parity_1v1"] = res["parity_3v3"] = "build CPU en échec"
+        # Bancs par taille croissante ; après un échec, les tailles supérieures du même mode sont sautées.
+        for ts in T4_TEAMS:
+            for n in T4_ARENAS:
+                name = f"t4_bench_{ts}v{ts}_{n}"
+                cmd = f"{cuda_env} {bench} --procs 1 --arenas {n} --engine rocketgpu --team-size {ts}"
+                step(name, cmd, 300)
+                res[name] = outcome(name)
+                if res[name] is not True:
+                    break
+        if remaining() > DIAG_MIN_S:  # diagnostic : la 1.4.1 sans correctif compile-t-elle pour sm_75 ?
+            diag = (
+                f"{build} --sha {RG141} --src {APP / 'vendor/src/RocketGPU-141-raw'} --jobs {affinity}"
+                f" --variant cuda --cuda-arch 75 --suffix sm75raw --target rocketgpu"
+            )
+            step("t4_diag_unpatched", diag, remaining() - 60)
+            res["diag_unpatched_compiles"] = outcome("t4_diag_unpatched")
+        else:
+            res["diag_unpatched_compiles"] = "sauté (budget)"
+
     runners = {
+        "t4": part_t4,
         "cuda_archs": part_cuda_archs,
         "rg_cuda": part_rg_cuda,
         "rg_cuda12": part_rg_cuda12,

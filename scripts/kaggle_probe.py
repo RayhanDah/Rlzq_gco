@@ -24,19 +24,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "kaggle" / "probe" / "probe_kernel.py"
-EMBED = ("scripts/benchmark_sim.py", "scripts/fetch_meshes.py", "scripts/build_rocketgpu.py")
+EMBED = (
+    "scripts/benchmark_sim.py",
+    "scripts/fetch_meshes.py",
+    "scripts/build_rocketgpu.py",
+    "scripts/rg_backend_parity.py",
+    "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch",
+)
 ACCELERATORS = {"t4": "NvidiaTeslaT4", "tpu": "TpuV5E8", "cpu": ""}  # "" : session CPU, aucun accélérateur
-TIMEOUT_S = 50 * 60  # budget interne du kernel : 40 min
+TIMEOUT_MARGIN_MIN = 10  # timeout Kaggle = budget interne du kernel + marge
 
 
 def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
 
 
-PROBE_PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu")  # miroir de PARTS dans probe_kernel.py
+PROBE_PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4")  # miroir de PARTS (probe_kernel.py)
 
 
-def render_kernel(commit: str, accelerator: str, parts: str = "") -> str:
+def render_kernel(commit: str, accelerator: str, parts: str = "", budget_min: int = 40) -> str:
     """Rend le kernel autonome. `parts` (ex. "rg_cuda12") fige les parties par défaut, un kernel Kaggle ne recevant
     pas d'arguments ; vide = choix automatique du kernel."""
     src = TEMPLATE.read_text(encoding="utf-8")
@@ -54,6 +60,12 @@ def render_kernel(commit: str, accelerator: str, parts: str = "") -> str:
         if assign not in src:
             raise ValueError("marqueur DEFAULT_PARTS introuvable dans le modèle")
         src = src.replace(assign, f'DEFAULT_PARTS = "{",".join(names)}"', 1)
+    assign = "DEFAULT_BUDGET_MIN = 40"
+    if assign not in src:
+        raise ValueError("marqueur DEFAULT_BUDGET_MIN introuvable dans le modèle")
+    if not 5 <= budget_min <= 11 * 60:
+        raise ValueError(f"budget invalide : {budget_min} min")
+    src = src.replace(assign, f"DEFAULT_BUDGET_MIN = {budget_min}", 1)
     return src.replace("__COMMIT__", commit).replace("__ACCELERATOR__", accelerator)
 
 
@@ -86,7 +98,8 @@ def main() -> int:
     ap.add_argument("--user", help="pseudo Kaggle (minuscules) ; requis sauf avec --colab")
     ap.add_argument("--colab", action="store_true", help="fichier unique pour Colab, sans métadonnées ni push")
     ap.add_argument("--parts", default="", help="parties figées dans le kernel, ex. rg_cuda12 ; vide = auto")
-    ap.add_argument("--acc", default="t4", help="liste parmi t4,tpu")
+    ap.add_argument("--acc", default="t4", help="liste parmi t4,tpu,cpu")
+    ap.add_argument("--budget-min", type=int, default=40, help="budget interne du kernel (min) ; timeout = +10 min")
     ap.add_argument("--push", action="store_true")
     args = ap.parse_args()
 
@@ -101,7 +114,7 @@ def main() -> int:
         out = ROOT / "build" / "colab"
         out.mkdir(parents=True, exist_ok=True)
         path = out / "rlgco_probe.py"
-        path.write_text(render_kernel(commit, "colab", args.parts), encoding="utf-8")
+        path.write_text(render_kernel(commit, "colab", args.parts, args.budget_min), encoding="utf-8")
         print(f"construit : {path} (commit {commit}) ; dans Colab : !python rlgco_probe.py")
         return 0
     if not args.user:
@@ -115,7 +128,9 @@ def main() -> int:
         out = ROOT / "build" / "kaggle" / f"probe-{key}"
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
-        (out / "probe_kernel.py").write_text(render_kernel(commit, ACCELERATORS[key], args.parts), encoding="utf-8")
+        (out / "probe_kernel.py").write_text(
+            render_kernel(commit, ACCELERATORS[key], args.parts, args.budget_min), encoding="utf-8"
+        )
         meta = metadata(args.user, key)
         (out / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         print(f"construit : {out} ({meta['id']}, commit {commit})")
@@ -123,7 +138,8 @@ def main() -> int:
             kaggle = ROOT / ".venv" / "Scripts" / "kaggle.exe"
             exe = str(kaggle) if kaggle.exists() else "kaggle"
             acc = ["--accelerator", ACCELERATORS[key]] if ACCELERATORS[key] else []
-            cmd = [exe, "kernels", "push", "-p", str(out), *acc, "-t", str(TIMEOUT_S)]
+            timeout_s = (args.budget_min + TIMEOUT_MARGIN_MIN) * 60
+            cmd = [exe, "kernels", "push", "-p", str(out), *acc, "-t", str(timeout_s)]
             print("+", " ".join(cmd), flush=True)
             if subprocess.run(cmd, cwd=ROOT).returncode != 0:
                 return 1

@@ -250,3 +250,89 @@ def test_probe_cuda_archs_part_is_known_and_bakeable() -> None:
     assert ns["parse_parts"]([], False) == (["cuda_archs"], 40 * 60)  # type: ignore[operator]
     assert "75" in ns["CUDA_ARCHS"] and "120" in ns["CUDA_ARCHS"]  # type: ignore[operator]
     assert ns["CUDA_OBJECT"] == build_rg.CUDA_OBJECT
+
+
+# --- ADR-015 (P0/P1) : sonde T4, banc multi-modes, correctif sm_75, parité CPU ↔ CUDA ---
+
+parity = load("scripts/rg_backend_parity.py")
+PATCH = ROOT / "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch"
+
+
+def test_aggregate_counts_all_cars_as_agents() -> None:
+    res = [{"env_steps": 100, "elapsed_s": 1.0, "t_start": 0.0, "t_end": 1.0, "goals": 0, "min_car_z": 17.0}]
+    assert bench.aggregate(res, tick_skip=8)["agent_sps"] == 200.0
+    assert bench.aggregate(res, tick_skip=8, cars_per_env=6)["agent_sps"] == 600.0
+
+
+def test_worker_rejects_team_size_outside_rocketgpu() -> None:
+    with pytest.raises(ValueError):
+        bench.worker((0, 0.1, 1, 8, 300.0, "x", "step", 2))
+    with pytest.raises(ValueError):
+        bench.worker((0, 0.1, 1, 8, 300.0, "x", "rocketgpu", 4))
+
+
+def test_probe_t4_part_is_known_bakeable_and_embeds_patch() -> None:
+    src = probe.render_kernel("abc1234", "NvidiaTeslaT4", "t4", 70)
+    ns: dict[str, object] = {"__name__": "probe_under_test"}
+    exec(compile(src, "k.py", "exec"), ns)
+    assert ns["parse_parts"]([], True) == (["t4"], 70 * 60)  # type: ignore[operator]
+    assert ns["RG141"] == build_rg.SHA_1_4_1 and len(build_rg.SHA_1_4_1) == 40
+    embedded = ns["EMBEDDED"]
+    assert embedded[ns["RG141_PATCH"]] == PATCH.read_text(encoding="utf-8")  # type: ignore[index]
+    assert "def record" in embedded["scripts/rg_backend_parity.py"]  # type: ignore[index]
+    with pytest.raises(ValueError):
+        probe.render_kernel("abc1234", "NvidiaTeslaT4", "t4", 0)
+
+
+def test_sm75_patch_only_narrows_the_five_assume_aligned_guards() -> None:
+    lines = PATCH.read_text(encoding="utf-8").splitlines()
+    removed = [s for s in lines if s.startswith("-") and not s.startswith("---")]
+    added = [s for s in lines if s.startswith("+") and not s.startswith("+++")]
+    assert removed == ["-#if defined(__CUDA_ARCH__)"] * 3  # 3 gardes couvrent les 5 appels
+    assert all(s.startswith("+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000") for s in added) and len(added) == 3
+
+
+def test_patch_applied_detects_applied_patch(tmp_path: Path) -> None:
+    import subprocess
+
+    src = tmp_path / "repo"
+    src.mkdir()
+    run = lambda *a: subprocess.run(["git", "-C", str(src), *a], check=True, capture_output=True)  # noqa: E731
+    run("init", "-q")
+    (src / "f.txt").write_text("a\n", encoding="utf-8")
+    run("add", "f.txt")
+    run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
+    (src / "f.txt").write_text("b\n", encoding="utf-8")
+    patch = tmp_path / "p.patch"
+    patch.write_bytes(subprocess.run(["git", "-C", str(src), "diff"], check=True, capture_output=True).stdout)
+    assert build_rg.patch_applied(src, patch)
+    run("checkout", "-q", "--", "f.txt")
+    assert not build_rg.patch_applied(src, patch)
+
+
+def test_parity_controls_are_deterministic_and_bounded() -> None:
+    import numpy as np
+
+    dt = np.dtype([(n, "<f4") for n in parity.AXES] + [(n, "u1") for n in parity.BITS])
+    a = parity.make_controls(dt, 6, 10, 3)
+    assert a.shape == (10, 6) and np.array_equal(a, parity.make_controls(dt, 6, 10, 3))
+    assert not np.array_equal(a, parity.make_controls(dt, 6, 10, 4))
+    assert all(np.abs(a[n]).max() <= 1.0 for n in parity.AXES)
+    assert all(set(np.unique(a[n])) <= {0, 1} for n in parity.BITS)
+
+
+def test_parity_compare_reports_horizon_errors_and_first_diff() -> None:
+    import numpy as np
+
+    steps = 150  # 10 s à tick_skip 8
+    a = {k: np.zeros((steps + 1, 4, 3), np.float32) for k in ("car_pos", "car_vel", "ball_pos", "ball_vel")}
+    b = {k: v.copy() for k, v in a.items()}
+    b["car_pos"][15:, 0, 0] = 3.0  # écart de 3 uu sur une voiture à partir du step 15 (1 s)
+    res = parity.compare_arrays(a, b, tick_skip=8)
+    assert res["car_pos"]["first_diff_step"] == 15
+    assert res["car_pos"]["0.5s"]["max"] == 0.0 and res["car_pos"]["1s"]["max"] == 3.0
+    assert res["car_pos"]["10s"]["median"] == 0.0
+    assert res["ball_vel"]["first_diff_step"] is None
+    b["ball_pos"] = b["ball_pos"][:, :2]
+    with pytest.raises(ValueError):
+        parity.compare_arrays(a, b, tick_skip=8)
