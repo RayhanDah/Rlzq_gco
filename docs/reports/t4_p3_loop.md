@@ -59,3 +59,32 @@ Référence, même type de session Kaggle T4, autre pile : `long_s0` jour 1 (sim
 - Encodeur de jetons plus étroit (128).
 - Une seule époque, ou des minibatchs plus gros.
 - `torch.compile` sur T4.
+
+## Confirmation : boucle avec le learner allégé (ADR-016 D8)
+Kernel `rlgco-probe-t4` version 7, commit 451716f, parti à 21:14:33 UTC, 1 240 s, toutes les étapes en code 0. Mêmes
+conditions que plus haut, avec les nouvelles valeurs par défaut : encodeur des voitures 128 et critique 128 (π reste en 256).
+
+| Config | Itérations | **Pas appris/s** | Avant (largeur 256) | Collecte (s) | Itération (s) | KL max |
+|---|---|---|---|---|---|---|
+| Mélange, overlap | 40 | **225 770** | 190 621 | 1,566 | 1,567 | 0,0069 |
+| 1v1 seul, 4 096 arènes, overlap | 40 | **272 058** | 193 135 | 0,866 | 0,867 | 0,0056 |
+| Mélange × 2, overlap | 25 | **269 904** | 175 642 | 2,237 | 2,623 | **0,0458** |
+| Mélange, overlap, encodeur des voitures 64 | 30 | 226 445 | — | 1,562 | 1,563 | 0,0088 |
+
+**Santé.** Aucune valeur non finie et aucune garde déclenchée.
+
+**Reprise sur CUDA (premier essai sur GPU).**
+- `resume_a` : 6 itérations, un checkpoint par itération.
+- `resume_b` : même commande, qui reprend `ckpt_000006_it00000006.pt` à l'itération 6.
+- Le générateur du collecteur sur le device est restauré et les arènes repartent au kickoff, sans erreur. C'est la
+  correction B1 de la revue, désormais vérifiée sur T4.
+
+**Lecture.**
+- Le mélange gagne +18 % (225,8k contre 190,6k), soit ≈ 3,7 fois `long_s0` sur T4. Le 1v1 gagne +41 %.
+- Pour le mélange, l'itération dure autant que la collecte : **la collecte est redevenue le goulot**. Un encodeur des
+  voitures de 64 ne change donc rien, et on garde 128.
+- Le mélange × 2 atteint 270k, mais le learner y reste le goulot (itération 2,62 s contre 2,24 s de collecte).
+- Sur ce mélange × 2, la KL monte à 0,0458, près du seuil de garde (0,05). C'est probablement dû aux 11 minibatchs par
+  époque au lieu de 6 (hypothèse, non vérifiée). Configuration à éviter sans réglage, ou à surveiller.
+- Levier suivant pour la collecte, non mesuré : un second collecteur sur cuda:1, qui est inactif ≈ 20 % du temps dans le
+  mélange.

@@ -162,7 +162,11 @@ Avec la variante retenue, le learner (1,24 s) passe sous le temps de collecte du
 - borne basse ≈ 221k pas appris/s (353 888 par itération, en 1,60 s de collecte) ;
 - la collecte elle-même allège aussi son inférence.
 
-À confirmer par un passage de la boucle sur T4.
+**Confirmé** le 2026-12-01 (commit 451716f, `docs/reports/t4_p3_loop.md`) :
+- mélange : **225,8k pas appris/s** (+18 %), la collecte redevient le goulot ;
+- 1v1 seul : 272,1k (+41 %) ;
+- mélange × 2 : 269,9k, mais KL max 0,046 ;
+- reprise sur CUDA vérifiée.
 
 ### Valeurs sans mesure
 K = 4 voies, `past_fraction` = 0,2, `refresh_every` = 10, largeur 256 : **estimé, non mesuré** sur T4 ; la sonde P3
