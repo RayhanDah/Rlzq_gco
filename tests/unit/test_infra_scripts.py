@@ -366,3 +366,25 @@ def test_probe_p3_part_embeds_training_loop() -> None:
     names = [n for n, _ in ns["P3_CONFIGS"]]  # type: ignore[attr-defined]
     assert names[0] == "mix_overlap" and len(set(names)) == len(names)
     assert all("--iters" in extra for _, extra in ns["P3_CONFIGS"])  # type: ignore[attr-defined]
+
+
+def test_bench_learner_runs_on_cpu_and_reports(tmp_path: Path) -> None:
+    bl = load("scripts/bench_learner_gpu.py")
+
+    rc = bl.main(
+        ["--device", "cpu", "--agents", "30", "--steps", "4", "--iters", "1", "--warmup", "0", "--minibatch", "64",
+         "--width", "32", "--tok-width", "16", "--value-width", "16", "--name", "t", "--out", str(tmp_path)]
+    )  # fmt: skip
+    rep = json.loads((tmp_path / "t.json").read_text(encoding="utf-8"))
+    assert rc == 0 and rep["n_samples"] > 0 and rep["median_update_s"] > 0
+    assert rep["params"]["value"] < rep["params"]["policy"]
+
+
+def test_probe_p3l_part_runs_learner_bench_without_build() -> None:
+    src = probe.render_kernel("abc1234", "NvidiaTeslaT4", "p3l", 30)
+    ns: dict[str, object] = {"__name__": "probe_under_test"}
+    exec(compile(src, "k.py", "exec"), ns)
+    assert ns["parse_parts"]([], True) == (["p3l"], 30 * 60)  # type: ignore[operator]
+    assert "scripts/bench_learner_gpu.py" in ns["EMBEDDED"]  # type: ignore[operator]
+    names = [n for n, _ in ns["P3L_CONFIGS"]]  # type: ignore[attr-defined]
+    assert names[0] == "base" and len(set(names)) == len(names)

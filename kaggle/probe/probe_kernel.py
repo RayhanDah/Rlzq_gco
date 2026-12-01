@@ -95,7 +95,7 @@ def py_versions() -> dict[str, str]:
     return out
 
 
-PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4", "p2", "p3")
+PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4", "p2", "p3", "p3l")
 RG141 = "506bb8ab02909beedaab4cf6e510e1b59254e197"  # RocketGPU 1.4.1
 RG141_PATCH = "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch"
 T4_ARENAS = (1024, 4096, 16384)
@@ -126,6 +126,18 @@ P3_CONFIGS = (
     ("mix_overlap_lanes1", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 30 --n-lanes 1"),
     ("mix_overlap_w512", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 25 --width 512"),
     ("mix2x_overlap", "--arenas 1:4096,2:2048,3:1366 --learner-device cuda:1 --overlap --iters 25"),
+)
+# Sonde P3l (ADR-016 D8) : learner seul sur cuda:1, lot synthétique au format P3 (aucun build RocketGPU).
+P3L_CONFIGS = (
+    ("base", ""),
+    ("v128", "--value-width 128"),
+    ("tok128", "--tok-width 128"),
+    ("tok128_v128", "--tok-width 128 --value-width 128"),
+    ("tok64_v128", "--tok-width 64 --value-width 128"),
+    ("base_compile", "--compile"),
+    ("tok128_v128_compile", "--tok-width 128 --value-width 128 --compile"),
+    ("base_epochs1", "--epochs 1"),
+    ("base_mb131k", "--minibatch 131072"),
 )
 DIAG_MIN_S = 15 * 60  # budget restant minimal pour la compilation diagnostique sans correctif
 CUDA_ARCHS = ("75", "80", "86", "89", "90", "120")  # T4, A100, RTX 30xx, RTX 40xx/L4, H100, RTX 50xx
@@ -414,7 +426,21 @@ def main() -> int:
             code = steps[f"p3_{name}"]["code"]
             res[name] = True if code == 0 else {-1: "expiré", -2: "sauté"}.get(int(code), False)  # type: ignore[call-overload]
 
+    def part_p3l() -> None:
+        """P3l (ADR-016 D8) : variantes allégées du learner, temps d'une mise à jour sur T4, sans simulateur."""
+        if not has_gpu:
+            rg_ok["p3l"] = "pas de GPU"
+            return
+        res: dict[str, object] = {}
+        rg_ok["p3l"] = res
+        bench = f"RLGCO_COMMIT={COMMIT} {py} {scripts / 'bench_learner_gpu.py'} --out {WORK / 'bench_learner'}"
+        for name, extra in P3L_CONFIGS:
+            step(f"p3l_{name}", f"{bench} --name {name} {extra}", 300)
+            code = steps[f"p3l_{name}"]["code"]
+            res[name] = True if code == 0 else {-1: "expiré", -2: "sauté"}.get(int(code), False)  # type: ignore[call-overload]
+
     runners = {
+        "p3l": part_p3l,
         "p3": part_p3,
         "p2": part_p2,
         "t4": part_t4,

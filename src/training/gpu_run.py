@@ -45,6 +45,9 @@ class GpuTrainConfig:
     no_touch_s: float = 20.0  # spec §2.2
     width: int = 256  # ADR-016 D2
     heads: int = 4
+    tok_width: int = 256  # encodeur de jetons (π et V) ; allègement du learner (ADR-016 D8)
+    value_width: int = 256  # largeur de V ; allègement du learner (ADR-016 D8)
+    compile: bool = False  # torch.compile des passes du learner
     amp: bool = True
     learner_device: str = "same"  # "same" ou "cuda:1"
     overlap: bool = False
@@ -123,12 +126,16 @@ def build(cfg: GpuTrainConfig, make_env: Callable[..., Any]) -> tuple[GpuCollect
             )
     dev = envs[0].device
     l_dev = dev if cfg.learner_device == "same" else torch.device(cfg.learner_device)
-    policy, value = AttentionPolicy(width=cfg.width, heads=cfg.heads), AttentionValue(width=cfg.width, heads=cfg.heads)
-    actor = AttentionPolicy(width=cfg.width, heads=cfg.heads)
+
+    def make_policy() -> AttentionPolicy:
+        return AttentionPolicy(width=cfg.width, heads=cfg.heads, tok_width=cfg.tok_width)
+
+    policy, actor = make_policy(), make_policy()
+    value = AttentionValue(width=cfg.value_width, heads=cfg.heads, tok_width=min(cfg.tok_width, cfg.value_width))
     actor.load_state_dict(policy.state_dict())
     sp = LaneSelfPlay(
         mode_specs([(e.n_envs, e.n_cars) for e in envs]),
-        lambda: AttentionPolicy(width=cfg.width, heads=cfg.heads),
+        make_policy,
         dev,
         past_fraction=cfg.past_fraction,
         n_lanes=cfg.n_lanes,
@@ -140,7 +147,7 @@ def build(cfg: GpuTrainConfig, make_env: Callable[..., Any]) -> tuple[GpuCollect
     )
     sp.add_snapshot(policy, 0)
     col = GpuCollector(envs, actor, cfg.steps, selfplay=sp, amp=cfg.amp, seed=cfg.seed + 1)
-    learner = GpuLearner(policy, value, cfg.ppo(), l_dev, amp=cfg.amp, seed=cfg.seed + 2)
+    learner = GpuLearner(policy, value, cfg.ppo(), l_dev, amp=cfg.amp, seed=cfg.seed + 2, compile=cfg.compile)
     return col, learner, sp
 
 

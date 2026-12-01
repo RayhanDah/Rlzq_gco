@@ -66,12 +66,17 @@ class GpuLearner:
         amp: bool = True,
         seed: int = 0,
         optimizer: Any = None,
+        compile: bool = False,
     ) -> None:
         self.cfg, self.device = cfg, device
         self.amp = amp and device.type == "cuda"
         self.policy, self.value = policy.to(device), value.to(device)
         self.params = [*self.policy.parameters(), *self.value.parameters()]
         self.optimizer = optimizer if optimizer is not None else make_optimizer(self.params, cfg, device)
+        # `compile` : passes du learner compilées (`torch.compile`) ; les modules d'origine portent les poids
+        # (state_dict, copie vers la collecte), les versions compilées les partagent.
+        self._pi: Any = torch.compile(self.policy) if compile else self.policy
+        self._v: Any = torch.compile(self.value) if compile else self.value
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp)
         self.generator = torch.Generator()
         self.generator.manual_seed(seed)
@@ -99,7 +104,7 @@ class GpuLearner:
         if obs.shape[0] == 0:
             return torch.zeros(0, device=self.device)
         with _autocast(self.device, self.amp):
-            return torch.cat([self.value(c).float() for c in torch.split(obs, self.cfg.minibatch_size)])
+            return torch.cat([self._v(c).float() for c in torch.split(obs, self.cfg.minibatch_size)])
 
     def update(self, batch: GpuBatch) -> dict[str, float]:
         cfg, dev = self.cfg, self.device
@@ -150,8 +155,8 @@ class GpuLearner:
                 mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + cfg.adv_norm_eps)
                 mb_obs = obs_l.index_select(0, idx)
                 with _autocast(dev, self.amp):
-                    logits = self.policy(mb_obs)
-                    v_pred = self.value(mb_obs)
+                    logits = self._pi(mb_obs)
+                    v_pred = self._v(mb_obs)
                 logp, entropy = log_prob_entropy(logits.float(), act_l.index_select(0, idx))
                 logratio = logp - old_logp_l.index_select(0, idx)
                 ratio = logratio.exp()

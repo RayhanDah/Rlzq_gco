@@ -70,3 +70,16 @@ def test_present_token_content_matters_and_gradients_flow() -> None:
 def test_rejects_width_not_divisible_by_heads() -> None:
     with pytest.raises(ValueError):
         AttentionPolicy(width=250, heads=4)
+
+
+def test_narrow_token_encoder_keeps_shapes_and_permutation_invariance() -> None:
+    torch.manual_seed(4)
+    pi, v = AttentionPolicy(width=64, tok_width=16), AttentionValue(width=32, tok_width=16)
+    obs = _obs(8, 3)
+    assert pi.tok_enc[0].out_features == 16 and pi.kv.in_features == 16 and pi(obs).shape == (8, 90)
+    assert v(obs).shape == (8,)
+    perm = obs.clone()
+    t = perm[:, SELF_DIM:].view(8, MAX_OTHERS, TOKEN_DIM)
+    t[:, :3] = obs[:, SELF_DIM:].view(8, MAX_OTHERS, TOKEN_DIM)[:, [2, 0, 1]]
+    with torch.no_grad():
+        torch.testing.assert_close(pi(perm), pi(obs), rtol=0, atol=1e-6)

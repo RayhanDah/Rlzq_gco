@@ -33,18 +33,24 @@ def _encoder(n_in: int, width: int) -> nn.Sequential:
 
 
 class AttentionNet(nn.Module):
-    """Tronc commun : `features(obs) -> (B, 2W)`, puis `head` (2W → W → W → n_out)."""
+    """Tronc commun : `features(obs) -> (B, 2W)`, puis `head` (2W → W → W → n_out). `tok_width` : largeur de
+    l'encodeur de jetons (défaut W) ; les clés et valeurs sont projetées de `tok_width` vers W."""
 
-    def __init__(self, n_out: int, head_gain: float, width: int = WIDTH, heads: int = HEADS) -> None:
+    def __init__(
+        self, n_out: int, head_gain: float, width: int = WIDTH, heads: int = HEADS, tok_width: int | None = None
+    ) -> None:
         super().__init__()
         if width % heads:
             raise ValueError(f"width={width} non divisible par heads={heads}")
+        tw = width if tok_width is None else tok_width
+        if tw < 1:
+            raise ValueError(f"tok_width={tw} >= 1 attendu")
         self.obs_dim = TOKEN_OBS_DIM
-        self.width, self.heads = width, heads
+        self.width, self.heads, self.tok_width = width, heads, tw
         self.self_enc = _encoder(SELF_DIM, width)
-        self.tok_enc = _encoder(TOKEN_DIM, width)
+        self.tok_enc = _encoder(TOKEN_DIM, tw)
         self.q = nn.Linear(width, width)
-        self.kv = nn.Linear(width, 2 * width)
+        self.kv = nn.Linear(tw, 2 * width)
         self.o = nn.Linear(width, width)
         for lin in (self.q, self.kv, self.o):
             init_linear(lin, 1.0)
@@ -72,16 +78,18 @@ class AttentionNet(nn.Module):
 class AttentionPolicy(AttentionNet):
     """π(a | s) : `forward(obs (B, 265)) -> logits (B, 90)`."""
 
-    def __init__(self, n_actions: int = N_ACTIONS, width: int = WIDTH, heads: int = HEADS) -> None:
-        super().__init__(n_actions, POLICY_HEAD_GAIN, width, heads)
+    def __init__(
+        self, n_actions: int = N_ACTIONS, width: int = WIDTH, heads: int = HEADS, tok_width: int | None = None
+    ) -> None:
+        super().__init__(n_actions, POLICY_HEAD_GAIN, width, heads, tok_width)
         self.n_actions = n_actions
 
 
 class AttentionValue(AttentionNet):
     """V(s) : `forward(obs (B, 265)) -> (B,)`."""
 
-    def __init__(self, width: int = WIDTH, heads: int = HEADS) -> None:
-        super().__init__(1, VALUE_HEAD_GAIN, width, heads)
+    def __init__(self, width: int = WIDTH, heads: int = HEADS, tok_width: int | None = None) -> None:
+        super().__init__(1, VALUE_HEAD_GAIN, width, heads, tok_width)
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         return super().forward(obs).squeeze(-1)
