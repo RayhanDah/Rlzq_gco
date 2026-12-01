@@ -7,9 +7,13 @@ device (`step_with_device_controls`) et les resets au kickoff passent par un tab
 
 Agents à plat `a = e·C + k` (slot de voiture), comme `env.batch_env.BatchEnv`. Ordre d'un step : contrôles et sim ->
 but (hausse de score) -> récompense GCO -> obs de s' (`final_obs`) -> reset au kickoff des arènes finies -> obs.
-Récompense GCO minimale : ±1 par équipe au but, 0 sinon (somme nulle). Fins : but (`terminated`), durée d'épisode
-(`truncated`). **Pas encore** de troncature « sans touche » (spec §2.2) ni d'états initiaux autres que le kickoff :
-c'est un env de mesure P2, pas encore l'env d'entraînement (P3).
+Récompense GCO : ±1 par équipe au but, 0 sinon (somme nulle, spec §2.1). Fins, priorité but > no-touch > durée
+(spec §2.2, ADR-016 D3) : but (`terminated`) ; aucune touche de balle depuis `no_touch_s` (`truncated`, désactivé si
+None) ; durée d'épisode `episode_s` (`truncated`) ; troncature forcée par l'appelant (`force_trunc`, self-play). États
+initiaux : kickoffs seuls (GCO-S). Obs v1 (ADR-003, défaut) ou v2 à jetons (ADR-016 D1, `obs_version=2`).
+
+Touche : `ball_hit_info.tick_count_when_hit` d'une voiture change pendant le step avec `is_valid` vrai (même source que
+`env.sim_adapter.touch_ticks`). Après chaque step (resets compris), l'horodatage courant est mémorisé.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import numpy as np
 
 from actions.table import ACTION_TABLE
 from obs.state import N_PADS, default_car_team
+from obs.tokens import TokenObsBuilder
 from obs.torch_builder import TorchObsBuilder, TorchState
 
 DEFAULT_DLL_DIR = r"C:\ProgramData\mingw64\mingw64\bin"
@@ -94,14 +99,19 @@ class GpuEnv:
         tick_skip: int = 8,
         *,
         episode_s: float = 300.0,
+        no_touch_s: float | None = None,
+        obs_version: int = 1,
         seed: int = 0,
         py_dir: str | None = None,
         mesh_dir: str | None = None,
     ) -> None:
         import torch
 
-        if n_envs < 1 or team_size not in (1, 2, 3) or tick_skip < 1:
-            raise ValueError(f"paramètres invalides : n_envs={n_envs}, team_size={team_size}, tick_skip={tick_skip}")
+        if n_envs < 1 or team_size not in (1, 2, 3) or tick_skip < 1 or obs_version not in (1, 2):
+            raise ValueError(
+                f"paramètres invalides : n_envs={n_envs}, team_size={team_size}, tick_skip={tick_skip}, "
+                f"obs_version={obs_version}"
+            )
         mesh = mesh_dir or os.environ.get("ROCKETGPU_COLLISION_MESH_DIR", "")
         if not mesh or not Path(mesh).is_dir():
             raise GpuSimUnavailableError("ROCKETGPU_COLLISION_MESH_DIR absent ou invalide")
@@ -115,6 +125,7 @@ class GpuEnv:
         self.n_cars = 2 * team_size
         self.n_agents = n_envs * self.n_cars
         self.max_ticks = round(episode_s * 120)
+        self.no_touch_ticks = None if no_touch_s is None else round(no_touch_s * 120)
         self.car_team = default_car_team(self.n_cars)
 
         cfg = rg.SimConfig()
@@ -128,7 +139,11 @@ class GpuEnv:
             raise RuntimeError(f"car_capacity {self.sim.car_capacity()} != {self.n_agents}")
 
         dev = self.device
-        self.obs_builder = TorchObsBuilder(self.n_cars, self.car_team, dev)
+        self.obs_builder: TorchObsBuilder | TokenObsBuilder = (
+            TorchObsBuilder(self.n_cars, self.car_team, dev)
+            if obs_version == 1
+            else TokenObsBuilder(self.n_cars, self.car_team, dev)
+        )
         self.obs_dim = self.obs_builder.dim
         self._axes = torch.tensor(np.array(ACTION_TABLE[:, :5]), device=dev)
         self._bits = torch.tensor(np.array(ACTION_TABLE[:, 5:]), device=dev).to(torch.uint8)
@@ -144,6 +159,11 @@ class GpuEnv:
         self._sign_blue = torch.where(team_t == 0, 1.0, -1.0).to(torch.float32)  # (C,) +1 bleu, -1 orange
         self.prev_actions = torch.full((self.n_agents,), -1, dtype=torch.long, device=dev)
         self.ep_ticks = torch.zeros(n_envs, dtype=torch.long, device=dev)
+        self.ticks_since_touch = torch.zeros(n_envs, dtype=torch.long, device=dev)
+        self.last_goal = torch.zeros(n_envs, dtype=torch.long, device=dev)
+        """Dernier step : +1 si le bleu a marqué, -1 si l'orange a marqué, 0 sinon (bilan du self-play)."""
+        self.last_no_touch = torch.zeros(n_envs, dtype=torch.bool, device=dev)
+        """Dernier step : troncature no-touch (diagnostic)."""
         self._fields = {
             "car": views.field_arrays(self.sim, "car_states"),
             "ball": views.field_arrays(self.sim, "ball_states"),
@@ -152,6 +172,7 @@ class GpuEnv:
         }
         self._alias: dict[tuple[str, str], Any] = {}
         self._scores = self._read_scores()
+        self._hit_ticks = self._read_hit_ticks()
 
     # --- lecture de l'état ---------------------------------------------------------------------------------------
 
@@ -162,12 +183,16 @@ class GpuEnv:
 
         fa = self._fields[group][name]
         if not self.cuda:
-            return torch.from_numpy(np.array(fa)).reshape(count, *shape)
+            arr = np.array(fa)
+            if arr.dtype == np.uint64:
+                arr = arr.view(np.int64)
+            return torch.from_numpy(arr).reshape(count, *shape)
         key = (group, name)
         t = self._alias.get(key)
         if t is None:
             cai = dict(fa.__cuda_array_interface__)
-            cai["typestr"] = cai["typestr"].replace("u4", "i4")  # torch ne lit pas toujours uint32 ; valeurs < 2**31
+            # torch ne lit pas toujours uint32/uint64 : même largeur signée (u4 < 2**31 ; u8 ne sert qu'à des égalités)
+            cai["typestr"] = cai["typestr"].replace("u4", "i4").replace("u8", "i8")
             t = torch.as_tensor(_Cai(cai), device=self.device)
             self._alias[key] = t
         return t.reshape(-1, *shape)[:count]
@@ -177,6 +202,15 @@ class GpuEnv:
         # clone : copie garantie même si `.long()` devenait un alias de la mémoire vivante du simulateur.
         blue = self._tensor("env", "blue_score", e, ()).long().clone()
         return blue, self._tensor("env", "orange_score", e, ()).long().clone()
+
+    def _read_hit_ticks(self) -> Any:
+        """(E, C) int64 : horodatage de la dernière touche de chaque voiture, -2 si aucune (copie)."""
+        import torch
+
+        a = self.n_agents
+        valid = self._tensor("car", "ball_hit_info.is_valid", a, ()) != 0
+        tick = self._tensor("car", "ball_hit_info.tick_count_when_hit", a, ()).long()
+        return torch.where(valid, tick, torch.full_like(tick, -2)).reshape(self.n_envs, self.n_cars).clone()
 
     def state(self) -> TorchState:
         e, c, a = self.n_envs, self.n_cars, self.n_agents
@@ -227,11 +261,23 @@ class GpuEnv:
         self.sim.apply_env_commands_device(self._cmd.data_ptr(), self.n_envs, 0)
         self._cmd[:, CMD_RESET_TO_KICKOFF] = 0
         self.ep_ticks.masked_fill_(done, 0)
+        self.ticks_since_touch.masked_fill_(done, 0)
         self.prev_actions.view(self.n_envs, self.n_cars).masked_fill_(done[:, None], -1)
 
-    def step(self, actions: Any) -> tuple[Any, Any, Any, Any, Any]:
-        """`actions` (A,) int64 sur le device. Renvoie `(obs, reward, terminated, truncated, final_obs)`, tenseurs (A,)
-        sauf obs `(A, obs_dim)`. `final_obs` = obs de s' avant reset (bootstrap des troncatures)."""
+    def reset_all(self) -> None:
+        """Toutes les arènes au kickoff (reprise, restauration), compteurs remis à zéro."""
+        import torch
+
+        self.reset_arenas(torch.ones(self.n_envs, dtype=torch.bool, device=self.device))
+        self._scores = self._read_scores()
+        self._hit_ticks = self._read_hit_ticks()
+
+    def step(self, actions: Any, force_trunc: Any = None) -> tuple[Any, Any, Any, Any, Any]:
+        """`actions` (A,) int64 sur le device ; `force_trunc` (E,) bool optionnel (troncature demandée, sans but).
+        Renvoie `(obs, reward, terminated, truncated, final_obs)`, tenseurs (A,) sauf obs `(A, obs_dim)`.
+        `final_obs` = obs de s' avant reset (bootstrap des troncatures)."""
+        import torch
+
         self._write_controls(actions)
         self.sim.step_with_device_controls(self._ctrl.data_ptr(), self.tick_skip, 0)
         self.prev_actions.copy_(actions)
@@ -243,10 +289,21 @@ class GpuEnv:
         goal = blue_goal | orange_goal
         r_env = blue_goal.float() - orange_goal.float()  # (E,) du point de vue bleu
         reward = (r_env[:, None] * self._sign_blue[None, :]).reshape(-1)
-        truncated_env = ~goal & (self.ep_ticks >= self.max_ticks)
+        self.last_goal = blue_goal.long() - orange_goal.long()
+        hits = self._read_hit_ticks()
+        touched = ((hits != self._hit_ticks) & (hits >= 0)).any(1)
+        self.ticks_since_touch = torch.where(touched, 0, self.ticks_since_touch + self.tick_skip)
+        timeout = self.ep_ticks >= self.max_ticks
+        if self.no_touch_ticks is not None:
+            self.last_no_touch = ~goal & (self.ticks_since_touch >= self.no_touch_ticks)
+            timeout = timeout | self.last_no_touch
+        if force_trunc is not None:
+            timeout = timeout | force_trunc
+        truncated_env = ~goal & timeout
         done = goal | truncated_env
         final_obs = self.obs()
         self.reset_arenas(done)
+        self._hit_ticks = self._read_hit_ticks()
         obs = self.obs()
         c = self.n_cars
         return obs, reward, goal.repeat_interleave(c), truncated_env.repeat_interleave(c), final_obs

@@ -1,0 +1,83 @@
+"""Entraînement PPO GCO-S « tout GPU » multi-modes (ADR-016). Exemple (smoke test local, build CPU de RocketGPU) :
+
+    ROCKETGPU_PY_DIR=vendor/build/rocketgpu-cpu-v141/python ROCKETGPU_COLLISION_MESH_DIR=vendor/collision_meshes \\
+    .venv/Scripts/python scripts/train_gpu.py --name smoke_p3 --iters 40 --arenas 1:40,2:20,3:15 --steps 32
+
+Sorties : `runs/<name>/` (config.json, train.jsonl) et `checkpoints/<name>/`. Reprise automatique du dernier checkpoint
+sain si la configuration est identique (hash).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from env.gpu_env import GpuEnv  # noqa: E402
+from training.gpu_run import GpuTrainConfig, train  # noqa: E402
+
+
+def parse_arenas(text: str) -> dict[str, int]:
+    out = {}
+    for part in text.split(","):
+        mode, n = part.split(":")
+        if mode not in ("1", "2", "3") or int(n) < 0:
+            raise argparse.ArgumentTypeError(f"mode:arènes attendu (1, 2, 3), reçu {part!r}")
+        out[mode] = int(n)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--name", required=True)
+    p.add_argument("--iters", type=int, required=True)
+    p.add_argument("--arenas", type=parse_arenas, default="1:1024,2:512,3:342")
+    p.add_argument("--steps", type=int, default=32)
+    p.add_argument("--width", type=int, default=256)
+    p.add_argument("--minibatch", type=int, default=65_536)
+    p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--learner-device", default="same")
+    p.add_argument("--overlap", action="store_true")
+    p.add_argument("--no-amp", action="store_true")
+    p.add_argument("--n-lanes", type=int, default=4)
+    p.add_argument("--past-fraction", type=float, default=0.2)
+    p.add_argument("--snapshot-every", type=int, default=50)
+    p.add_argument("--refresh-every", type=int, default=10)
+    p.add_argument("--checkpoint-every-s", type=float, default=1200.0)
+    p.add_argument("--max-hours", type=float, default=0.0)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--run-root", type=Path, default=ROOT / "runs")
+    p.add_argument("--ckpt-root", type=Path, default=ROOT / "checkpoints")
+    a = p.parse_args(argv)
+    cfg = GpuTrainConfig(
+        name=a.name,
+        total_iterations=a.iters,
+        arenas=a.arenas,
+        steps=a.steps,
+        width=a.width,
+        minibatch_size=a.minibatch,
+        epochs=a.epochs,
+        learner_device=a.learner_device,
+        overlap=a.overlap,
+        amp=not a.no_amp,
+        n_lanes=a.n_lanes,
+        past_fraction=a.past_fraction,
+        snapshot_every=a.snapshot_every,
+        refresh_every=a.refresh_every,
+        checkpoint_every_s=a.checkpoint_every_s,
+        max_hours=a.max_hours,
+        seed=a.seed,
+    )
+    t0 = time.time()
+    rec = train(cfg, GpuEnv, a.run_root / a.name, a.ckpt_root / a.name, log=lambda m: print(m, flush=True))
+    print(f"fin : {rec.get('iteration', -1) + 1} itérations, {rec.get('agent_steps', 0)} pas appris, "
+          f"{time.time() - t0:.0f} s", flush=True)  # fmt: skip
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

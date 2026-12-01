@@ -353,3 +353,16 @@ def test_probe_p2_part_embeds_src_and_e2e_bench() -> None:
         assert rel in embedded  # type: ignore[operator]
     names = [n for n, _ in ns["P2_CONFIGS"]]  # type: ignore[attr-defined]
     assert names[0] == "1v1_4096_same" and len(set(names)) == len(names)
+
+
+def test_probe_p3_part_embeds_training_loop() -> None:
+    src = probe.render_kernel("abc1234", "NvidiaTeslaT4", "p3", 60)
+    ns: dict[str, object] = {"__name__": "probe_under_test"}
+    exec(compile(src, "k.py", "exec"), ns)
+    assert ns["parse_parts"]([], True) == (["p3"], 60 * 60)  # type: ignore[operator]
+    embedded = ns["EMBEDDED"]
+    for rel in ("scripts/train_gpu.py", "src/training/gpu_run.py", "src/models/attention.py", "src/obs/tokens.py"):
+        assert rel in embedded  # type: ignore[operator]
+    names = [n for n, _ in ns["P3_CONFIGS"]]  # type: ignore[attr-defined]
+    assert names[0] == "mix_overlap" and len(set(names)) == len(names)
+    assert all("--iters" in extra for _, extra in ns["P3_CONFIGS"])  # type: ignore[attr-defined]

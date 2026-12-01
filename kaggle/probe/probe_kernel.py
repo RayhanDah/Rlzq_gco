@@ -95,7 +95,7 @@ def py_versions() -> dict[str, str]:
     return out
 
 
-PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4", "p2")
+PARTS = ("rg_cuda", "rg_cuda12", "cuda_archs", "rocketsim", "rg_cpu", "t4", "p2", "p3")
 RG141 = "506bb8ab02909beedaab4cf6e510e1b59254e197"  # RocketGPU 1.4.1
 RG141_PATCH = "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch"
 T4_ARENAS = (1024, 4096, 16384)
@@ -114,6 +114,18 @@ P2_CONFIGS = (
         "--team-size 1 --envs 4096 --learner-device cuda:1 --overlap --pi-width 1024 --v-width 1024",
     ),
     ("1v1_4096_same_fp32", "--team-size 1 --envs 4096 --amp none"),
+)
+# Sonde P3 (ADR-016) : boucle complète `scripts/train_gpu.py` (obs v2, attention, self-play à voies, 3 modes mêlés).
+# Mélange par défaut : nombres d'agents égaux par mode (2 048 × 2, 1 024 × 4, 683 × 6). Ordre : la plus informative
+# d'abord ; chaque config a un plafond d'itérations et de temps.
+P3_MIX = "--arenas 1:2048,2:1024,3:683"
+P3_CONFIGS = (
+    ("mix_overlap", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 40"),
+    ("mix_same", f"{P3_MIX} --iters 25"),
+    ("1v1_4096_overlap", "--arenas 1:4096,2:0,3:0 --learner-device cuda:1 --overlap --iters 40"),
+    ("mix_overlap_lanes1", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 30 --n-lanes 1"),
+    ("mix_overlap_w512", f"{P3_MIX} --learner-device cuda:1 --overlap --iters 25 --width 512"),
+    ("mix2x_overlap", "--arenas 1:4096,2:2048,3:1366 --learner-device cuda:1 --overlap --iters 25"),
 )
 DIAG_MIN_S = 15 * 60  # budget restant minimal pour la compilation diagnostique sans correctif
 CUDA_ARCHS = ("75", "80", "86", "89", "90", "120")  # T4, A100, RTX 30xx, RTX 40xx/L4, H100, RTX 50xx
@@ -379,7 +391,31 @@ def main() -> int:
             code = steps[f"p2_{name}"]["code"]
             res[name] = True if code == 0 else {-1: "expiré", -2: "sauté"}.get(int(code), False)  # type: ignore[call-overload]
 
+    def part_p3() -> None:
+        """P3 (ADR-016) : build CUDA sm_75 corrigé puis débit de la boucle d'entraînement complète sur 2 T4."""
+        if not has_gpu:
+            rg_ok["p3"] = "pas de GPU"
+            return
+        res: dict[str, object] = {"build_cuda": False}
+        rg_ok["p3"] = res
+        patch = APP / RG141_PATCH
+        b141 = f"{build} --sha {RG141} --patch {patch} --src {APP / 'vendor/src/RocketGPU-141'} --jobs {affinity}"
+        if not step("p3_build_cuda", f"{b141} --variant cuda --cuda-arch 75 --suffix sm75p", remaining()):
+            return
+        res["build_cuda"] = True
+        built = APP / "vendor/build/rocketgpu-cuda-sm75p"
+        env = f"ROCKETGPU_PY_DIR={built / 'python'} ROCKETGPU_COLLISION_MESH_DIR={meshes}"
+        train = (
+            f"{py} {scripts / 'train_gpu.py'} --run-root {WORK / 'p3_runs'} --ckpt-root {APP / 'p3_ckpt'}"
+            " --checkpoint-every-s 1e9 --snapshot-every 10 --refresh-every 5"
+        )
+        for name, extra in P3_CONFIGS:
+            step(f"p3_{name}", f"{env} {train} --name {name} {extra}", 420)
+            code = steps[f"p3_{name}"]["code"]
+            res[name] = True if code == 0 else {-1: "expiré", -2: "sauté"}.get(int(code), False)  # type: ignore[call-overload]
+
     runners = {
+        "p3": part_p3,
         "p2": part_p2,
         "t4": part_t4,
         "cuda_archs": part_cuda_archs,

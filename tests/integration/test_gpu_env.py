@@ -98,3 +98,82 @@ def test_goal_gives_zero_sum_reward_terminates_and_resets() -> None:
     assert reward.tolist() == [1.0, -1.0, 0.0, 0.0]  # bleu (slot 0) +1, orange (slot 1) -1
     assert not torch.equal(obs[:2], final_obs[:2]) and torch.equal(obs[2:], final_obs[2:])
     assert env.ep_ticks[0] == 0
+
+
+NOOP = 8  # ligne nulle de la table d'actions (`actions.table.ACTION_TABLE[8]`)
+
+
+def test_idle_cars_are_truncated_by_no_touch_after_exactly_20_s() -> None:
+    try:
+        env = GpuEnv(3, 1, no_touch_s=20.0, episode_s=120.0, seed=0)
+    except GpuSimUnavailableError as exc:
+        pytest.skip(f"RocketGPU CPU indisponible : {exc}")
+    noop = torch.full((env.n_agents,), NOOP, dtype=torch.long)
+    # Act : voitures immobiles, personne ne touche la balle ; 20 s = 2 400 ticks = 300 steps de 8 ticks.
+    for _ in range(299):
+        _, _, term, trunc, _ = env.step(noop)
+        assert not term.any() and not trunc.any()
+    _, reward, term, trunc, _ = env.step(noop)
+    # Assert
+    assert trunc.all() and not term.any() and not reward.any()
+    assert env.last_no_touch.all() and (env.ticks_since_touch == 0).all() and (env.ep_ticks == 0).all()
+
+
+def test_ball_dropped_on_a_car_counts_as_a_touch() -> None:
+    try:
+        env = GpuEnv(2, 1, no_touch_s=20.0, seed=0)
+    except GpuSimUnavailableError as exc:
+        pytest.skip(f"RocketGPU CPU indisponible : {exc}")
+    noop = torch.full((env.n_agents,), NOOP, dtype=torch.long)
+    for _ in range(10):
+        env.step(noop)
+    assert (env.ticks_since_touch == 80).all()
+    cars = np.zeros(env.n_agents, dtype=env._views.state_dtype("car_states"))
+    env.sim.download_state_array("car_states", cars.ctypes.data, env.n_agents)
+    balls = np.zeros(2, dtype=env._views.state_dtype("ball_states"))
+    env.sim.download_state_array("ball_states", balls.ctypes.data, 2)
+    balls["pos"][0] = cars["pos"][0] + np.array([0.0, 0.0, 160.0], dtype=np.float32)  # arène 0, sur la voiture 0
+    balls["vel"][0] = (0.0, 0.0, -500.0)
+    env.sim.upload_state_array("ball_states", balls.ctypes.data, 2)
+    # Act
+    touched_at = None
+    for i in range(10):
+        env.step(noop)
+        if env.ticks_since_touch[0] == 0:
+            touched_at = i
+            break
+    # Assert : arène 0 touchée, arène 1 (balle au centre, voitures immobiles) toujours sans touche.
+    assert touched_at is not None
+    assert env.ticks_since_touch[1] == 80 + 8 * (touched_at + 1)
+
+
+def test_forced_truncation_resets_only_requested_arenas_without_reward() -> None:
+    try:
+        env = GpuEnv(3, 2, seed=0)
+    except GpuSimUnavailableError as exc:
+        pytest.skip(f"RocketGPU CPU indisponible : {exc}")
+    for _ in range(5):
+        env.step(torch.randint(0, 90, (env.n_agents,)))
+    # Act
+    _, reward, term, trunc, _ = env.step(
+        torch.randint(0, 90, (env.n_agents,)), force_trunc=torch.tensor([False, True, False])
+    )
+    # Assert
+    assert trunc.tolist() == [False] * 4 + [True] * 4 + [False] * 4
+    assert not term.any() and not reward.any()
+    assert env.ep_ticks.tolist() == [48, 0, 48]
+
+
+def test_obs_v2_is_token_layout_of_v1() -> None:
+    try:
+        v1 = GpuEnv(4, 3, seed=0)
+        v2 = GpuEnv(4, 3, seed=0, obs_version=2)
+    except GpuSimUnavailableError as exc:
+        pytest.skip(f"RocketGPU CPU indisponible : {exc}")
+    from obs.tokens import SELF_DIM, TOKEN_OBS_DIM
+
+    act = torch.randint(0, 90, (v1.n_agents,))
+    o1, *_ = v1.step(act)
+    o2, *_ = v2.step(act)
+    assert o2.shape == (v1.n_agents, TOKEN_OBS_DIM)
+    assert torch.equal(o2[:, :SELF_DIM], o1[:, :SELF_DIM])

@@ -1,0 +1,168 @@
+"""Boucle `training.gpu_run` (ADR-016), build **CPU** de RocketGPU 1.4.1 : reprise, état restauré, overlap, gardes.
+
+Lancer avec `ROCKETGPU_PY_DIR=vendor/build/rocketgpu-cpu-v141/python` et
+`ROCKETGPU_COLLISION_MESH_DIR=vendor/collision_meshes`.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from env.gpu_env import GpuEnv, GpuSimUnavailableError  # noqa: E402
+from training.checkpoint import CheckpointManager  # noqa: E402
+from training.gpu_run import GpuTrainConfig, _restore, build, train  # noqa: E402
+
+
+def _cfg(iters: int) -> GpuTrainConfig:
+    return GpuTrainConfig(
+        name="t",
+        total_iterations=iters,
+        arenas={"1": 5, "2": 0, "3": 5},
+        steps=8,
+        width=32,
+        minibatch_size=1024,
+        snapshot_every=1,
+        refresh_every=1,
+        checkpoint_every_s=0.0,
+        lr_start=1e-3,
+        lr_end=1e-3,
+    )
+
+
+@pytest.fixture
+def sim_ok() -> None:
+    try:
+        GpuEnv(1, 1)
+    except GpuSimUnavailableError as exc:
+        pytest.skip(f"RocketGPU CPU indisponible : {exc}")
+
+
+def _iters(run: Path) -> list[int]:
+    lines = (run / "train.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(x)["iteration"] for x in lines]
+
+
+def test_resume_continues_from_last_checkpoint(sim_ok: None, tmp_path: Path) -> None:
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    train(_cfg(3), GpuEnv, run, ck, log=lambda m: None)
+    # Act : nouvelle session, même expérience ; seuls des champs de session changent (limite horaire, cadence).
+    session = dataclasses.replace(_cfg(3), max_hours=11.5, checkpoint_every_s=600.0)
+    rec = train(session, GpuEnv, run, ck, log=lambda m: None)
+    # Assert : reprise à l'itération 3, déjà la dernière ; une autre expérience (longueur) est refusée.
+    assert rec == {} and _iters(run) == [0, 1, 2]
+    with pytest.raises(ValueError, match="hash"):
+        train(_cfg(5), GpuEnv, run, ck, log=lambda m: None)
+
+
+def test_interrupted_run_resumes_at_next_iteration(sim_ok: None, tmp_path: Path) -> None:
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    cfg = dataclasses.replace(_cfg(4), checkpoint_every_s=1e9)  # aucun checkpoint périodique
+    # Act : arrêt demandé avant l'itération 2 (checkpoint écrit à l'arrêt), puis nouvelle session.
+    train(cfg, GpuEnv, run, ck, log=lambda m: None, stop=lambda it: it >= 2)
+    saved = [r.iteration for r in CheckpointManager(ck).checkpoints()]
+    train(cfg, GpuEnv, run, ck, log=lambda m: None)
+    # Assert
+    assert saved == [0, 2] and _iters(run) == [0, 1, 2, 3]  # 0 : point de restauration initial
+
+
+def test_restored_learning_state_is_exact(sim_ok: None, tmp_path: Path) -> None:
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    train(_cfg(2), GpuEnv, run, ck, log=lambda m: None)
+    _, state = CheckpointManager(ck).load_latest(healthy_only=True) or (None, None)
+    assert state is not None and state["iteration"] == 2 and state["learner"]["version"] == 2
+    col, learner, sp = build(_cfg(2), GpuEnv)
+    # Act
+    it, steps = _restore(state, col, learner, sp)
+    # Assert : poids, Adam, pool et voies, générateurs identiques à l'état sauvegardé.
+    assert (it, steps) == (2, state["agent_steps"])
+    for k, v in learner.policy.state_dict().items():
+        assert torch.equal(v, state["learner"]["policy"][k])
+    for k, v in learner.optimizer.state_dict()["state"].items():
+        assert torch.equal(v["exp_avg"], state["learner"]["optimizer"]["state"][k]["exp_avg"])
+    assert sp.lane_uid == state["selfplay"]["lane_uid"] and len(sp.pool) == len(state["selfplay"]["pool"]["uids"])
+    for a, b in zip(col.policy.parameters(), learner.policy.parameters(), strict=True):
+        assert torch.equal(a, b)
+    assert torch.equal(col.generator.get_state(), state["collector"]["generator"])
+    assert dataclasses.asdict(_cfg(2)) == state["train_config"]
+
+
+def test_overlap_mode_learns_one_version_behind(sim_ok: None, tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    train(dataclasses.replace(_cfg(4), overlap=True), GpuEnv, run, tmp_path / "ck", log=lambda m: None)
+    lines = [json.loads(x) for x in (run / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+    # Itération 0 : aucune mise à jour terminée ; ensuite staleness 1 (sauf après un checkpoint : join, staleness 0).
+    assert lines[0].get("staleness") is None
+    assert all(r["staleness"] in (0.0, 1.0) for r in lines[1:]) and len(lines) == 4
+    state = CheckpointManager(tmp_path / "ck").load_latest()
+    assert state is not None and state[1]["learner"]["version"] == 4  # toutes les mises à jour faites avant la fin
+
+
+def test_nan_guard_restores_last_healthy_checkpoint(sim_ok: None, tmp_path: Path, monkeypatch) -> None:
+    from training import gpu_ppo
+
+    real = gpu_ppo.GpuLearner.update
+    calls = {"n": 0}
+
+    def flaky(self, batch):
+        calls["n"] += 1
+        out = real(self, batch)
+        if calls["n"] == 3:
+            out["policy_loss"] = float("nan")
+        return out
+
+    monkeypatch.setattr(gpu_ppo.GpuLearner, "update", flaky)
+    logs: list[str] = []
+    run = tmp_path / "run"
+    train(_cfg(4), GpuEnv, run, tmp_path / "ck", log=logs.append)
+    lines = [json.loads(x) for x in (run / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["iteration"] for r in lines] == [0, 1, 2, 2, 3]  # l'itération 2 est rejouée après restauration
+    assert "non fini" in lines[2]["guard"] and any("restauration" in m for m in logs)
+
+
+class _CudaLikeGenerator:
+    """Générateur qui, comme un `torch.Generator` CUDA, n'accepte qu'un état sur CPU (régression B1)."""
+
+    device = torch.device("cuda")
+
+    def __init__(self) -> None:
+        self.state = torch.zeros(16, dtype=torch.uint8)
+
+    def get_state(self) -> torch.Tensor:
+        return self.state
+
+    def set_state(self, s: torch.Tensor) -> None:
+        assert s.device.type == "cpu", "RNG state must be a torch.ByteTensor (CPU)"
+        self.state = s
+
+
+def test_restore_restarts_arenas_and_feeds_cpu_rng_state(sim_ok: None, tmp_path: Path) -> None:
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    train(_cfg(2), GpuEnv, run, ck, log=lambda m: None)
+    _, state = CheckpointManager(ck).load_latest(healthy_only=True) or (None, None)
+    assert state is not None
+    col, learner, sp = build(_cfg(2), GpuEnv)
+    col.collect()  # arènes en cours d'épisode
+    assert all(bool((e.ep_ticks > 0).all()) for e in col.envs)
+    col.generator = _CudaLikeGenerator()  # type: ignore[assignment]
+    # Act
+    _restore(state, col, learner, sp)
+    # Assert : toutes les arènes au kickoff, obs relue, suite des kickoffs reprise.
+    assert all(bool((e.ep_ticks == 0).all()) and bool((e.prev_actions == -1).all()) for e in col.envs)
+    want = [r.tolist() for r in state["collector"]["kickoff_resets"]]
+    assert [(e._resets - 1).tolist() for e in col.envs] == want  # +1 : reset_all de la reprise
+    assert torch.equal(col.obs, torch.cat([e.obs() for e in col.envs]))
+
+
+def test_first_checkpoint_is_written_before_learning(sim_ok: None, tmp_path: Path) -> None:
+    ck = tmp_path / "ck"
+    train(dataclasses.replace(_cfg(1), checkpoint_every_s=1e9), GpuEnv, tmp_path / "run", ck, log=lambda m: None)
+    refs = CheckpointManager(ck).checkpoints()
+    assert [r.iteration for r in refs] == [0, 1]
+    first = CheckpointManager.load(refs[0].path)
+    assert first["learner"]["version"] == 0

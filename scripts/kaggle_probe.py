@@ -31,6 +31,7 @@ EMBED = (
     "scripts/rg_backend_parity.py",
     "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch",
     "scripts/bench_gpu_e2e.py",
+    "scripts/train_gpu.py",
     *sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "src").rglob("*.py")),  # env torch de P2 et dépendances
 )
 ACCELERATORS = {"t4": "NvidiaTeslaT4", "tpu": "TpuV5E8", "cpu": ""}  # "" : session CPU, aucun accélérateur
@@ -49,6 +50,7 @@ PROBE_PARTS = (
     "rg_cpu",
     "t4",
     "p2",
+    "p3",
 )  # miroir de PARTS (probe_kernel.py)
 
 
