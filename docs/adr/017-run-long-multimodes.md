@@ -134,13 +134,17 @@ GO utilisateur du 2026-12-02 : « Oui, échéance +1 semaine ». C1 b, et les re
    - Learner sur cuda:1 en overlap, Kaggle 2 × T4 seulement ; graine 0 ; run `gco_mm_s0`.
 3. **Reprise (C3 a).** L'écart d'ADR-016 D6 est accepté : à chaque reprise, les arènes repartent au kickoff.
 4. **Critères d'arrêt (C6 a)**, alignés sur `configs/long_run.yaml` (ADR-005 D6) :
-   - K2 : entropie < 10 % de ln 90 ⇒ STOP ; alerte à 50 % ;
+   - K2 : entropie < 10 % de ln 90 ⇒ STOP avant 1B pas appris ; après 1B, alerte seulement. Alerte journalisée sous
+     50 % de ln 90 pendant tout le run. C'est la sémantique de `training.guards` et de `long_s0` (« avant S1 »),
+     celle que le GO a retenue (« les mêmes que `long_s0` ») ;
    - K3 : EV ≤ 0 pendant 50 itérations ⇒ STOP, armé après 1B ;
    - K4 : NaN/Inf, ou KL > 0,05 pendant 5 itérations ⇒ restauration du dernier checkpoint sain ;
-   - K5 : plus de 3 restaurations dans la session, ou 2 de suite sans itération saine entre elles ⇒ STOP.
+   - K5 : plus de 3 restaurations **sur tout le run** (compteur gardé dans le checkpoint, d'une session à l'autre), ou
+     2 de suite sans itération saine entre elles ⇒ STOP.
+   - Un STOP écrit `runs/<run>/KILLED`, qui refuse toute reprise.
    - Un STOP n'est pas repris sans décision humaine.
 5. **Critère de succès et éval (C7 a).**
-   - Un instantané de π est gardé tous les ≈ 1B (2 826 itérations).
+   - Un instantané de π est gardé tous les ≈ 1B (2 826 itérations), plus un à la dernière itération.
    - Ils sont évalués hors ligne sur le laptop entre deux sessions, contre l'aléatoire dans chaque mode (victoires,
      taux de touche) : c'est le suivi de santé.
    - **Critère de succès** : l'instantané retenu bat en 1v1, en tête-à-tête, le meilleur instantané de `long_s0`
@@ -158,6 +162,24 @@ GO utilisateur du 2026-12-02 : « Oui, échéance +1 semaine ». C1 b, et les re
 5. Smoke T4 ≤ 30 min sur le commit de lancement, avec deux sessions relayées (start → fetch → start), rapport
    `docs/reports/t4_g4_smoke.md`.
 6. `python scripts/gate_check.py G4` sans FAIL, puis lancement.
+
+**Revue `code-reviewer` (d482f74, 2026-12-02) : REQUEST CHANGES, traitée.**
+- B1, corrigé : le checkpoint d'arrêt (limite horaire, SIGINT, STOP) était marqué sain sans regarder la mise à jour encore
+  en vol (overlap). Il pouvait transmettre des poids NaN à la session suivante. Il est maintenant sain seulement si
+  les statistiques de cette mise à jour sont finies, si sa KL est sous le seuil, si aucune série KL n'est en cours et si
+  les poids sont finis. Test de régression vu échouer avant le correctif.
+- I1 : le STOP K2 coupé après 1B est voulu (même sémantique que `long_s0`). L'ADR le dit maintenant.
+- I2, risque accepté : comme pour `long_s0`, le run vit dans `/tmp/relay` pendant la session et n'est archivé dans
+  `/kaggle/working` qu'à la fin. Si Kaggle tue le kernel sans passer par `finally`, on perd la session, au plus ≈ 11 h,
+  mais pas le run : la session suivante repart du pack précédent. Ce n'est jamais arrivé en 3 sessions `long_s0`.
+- Mineurs :
+  - M1 corrigé : la KL de la mise à jour en vol entre dans le critère « sain » ;
+  - M3 corrigé : l'instantané final est écrit ;
+  - `KILLED` est écrit avant le checkpoint ;
+  - M2 : K5 cumulatif, noté plus haut ;
+  - M4 accepté : un instantané réécrit après une restauration fait refuser `sync`, à trancher à la main ;
+  - M5 accepté : un arrêt par timeout s'affiche `run_failed` même si le checkpoint est propre ; `sync` ne lit pas le
+    statut.
 
 ## Conséquences
 - Risques ouverts, sans blocage pour G4 :

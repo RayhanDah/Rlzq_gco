@@ -248,6 +248,37 @@ def test_eval_snapshots_are_written_every_n_iterations(sim_ok: None, tmp_path: P
     cfg = dataclasses.replace(_cfg(4), eval_snapshot_every=2)
     train(cfg, GpuEnv, tmp_path / "run", tmp_path / "ck", log=lambda m: None)
     snaps = sorted(p.name for p in (tmp_path / "ck" / "eval_snapshots").iterdir())
-    assert snaps == ["pi_it00000002.pt", "pi_it00000004.pt"]
+    assert snaps == ["pi_it00000002.pt", "pi_it00000004.pt"]  # la dernière (4) est aussi la finale
     blob = torch.load(tmp_path / "ck" / "eval_snapshots" / snaps[-1], weights_only=False)
     assert blob["iteration"] == 4 and "policy" in blob and blob["train_config"]["width"] == 32
+
+
+def test_stop_checkpoint_after_a_diverged_update_is_not_healthy(sim_ok: None, tmp_path: Path, monkeypatch) -> None:
+    # Régression B1 (revue du 2026-12-02) : en overlap, la mise à jour en vol au moment de l'arrêt (fin de session)
+    # rend des stats NaN ; le checkpoint d'arrêt était marqué sain et seul transmis à la session suivante.
+    from training import gpu_ppo
+
+    real = gpu_ppo.GpuLearner.update
+    calls = {"n": 0}
+
+    def flaky(self, batch):
+        calls["n"] += 1
+        out = real(self, batch)
+        if calls["n"] == 3:  # mise à jour du lot de l'itération 2, encore en vol à l'itération 3
+            out["policy_loss"] = float("nan")
+        return out
+
+    monkeypatch.setattr(gpu_ppo.GpuLearner, "update", flaky)
+    cfg = dataclasses.replace(_cfg(10), overlap=True, checkpoint_every_s=1e9)
+    train(cfg, GpuEnv, tmp_path / "run", tmp_path / "ck", log=lambda m: None, stop=lambda it: it >= 3)
+    mgr = CheckpointManager(tmp_path / "ck")
+    assert mgr.load_latest()[1]["iteration"] == 3  # checkpoint d'arrêt écrit...
+    assert mgr.load_latest(healthy_only=True)[1]["iteration"] == 0  # ... mais pas sain
+
+
+def test_final_eval_snapshot_is_written_off_cadence(sim_ok: None, tmp_path: Path) -> None:
+    # Revue M3 : 56 516 n'est pas multiple de 2 826 ; l'instantané final doit exister quand même.
+    cfg = dataclasses.replace(_cfg(5), eval_snapshot_every=2)
+    train(cfg, GpuEnv, tmp_path / "run", tmp_path / "ck", log=lambda m: None)
+    snaps = sorted(p.name for p in (tmp_path / "ck" / "eval_snapshots").iterdir())
+    assert snaps == ["pi_it00000002.pt", "pi_it00000004.pt", "pi_it00000005.pt"]

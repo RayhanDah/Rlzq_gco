@@ -273,6 +273,12 @@ def train(
         except BaseException as exc:  # relevée au join
             pending["error"] = exc
 
+    def _ckpt_healthy(late: dict[str, float]) -> bool:
+        """Checkpoint « sain » : poids finis, statistiques finies de la dernière mise à jour (`late` : non encore vue
+        par la garde, en overlap), aucune série KL en cours et KL de `late` sous le seuil."""
+        kl_ok = late.get("approx_kl", 0.0) <= cfg.kl_threshold
+        return _healthy(late, learner) and gstate.kl_streak == 0 and kl_ok
+
     def join() -> dict[str, float]:
         nonlocal thread
         if thread is not None:
@@ -292,10 +298,11 @@ def train(
         elif stop is not None and stop(it):
             why = "arrêt demandé"
         if why is not None:
+            stats_stop: dict[str, float] = {}
             if thread is not None:
-                pending["stats"] = join()
+                stats_stop = join()  # mise à jour en vol : jamais vue par la garde (revue B1)
                 col.sync_weights(learner.policy, learner.version)
-            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate))
+            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=_ckpt_healthy(stats_stop))
             log(f"{why} : checkpoint itération {it}")
             break
         t0 = time.perf_counter()
@@ -339,8 +346,8 @@ def train(
             append_jsonl(log_path, rec)
             if thread is not None:
                 join()
-            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=False)
             (run_dir / KILLED).write_text(json.dumps({"iteration": it, "guard": rec["guard"]}), encoding="utf-8")
+            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=False)
             raise TrainingAborted(f"garde : {rec['guard']} ; STOP (fichier {KILLED})")
         if action is Action.RESTORE:
             append_jsonl(log_path, rec)
@@ -353,7 +360,7 @@ def train(
             log(f"garde : {rec['guard']} ; restauration de {found[0].name}")
             continue
         append_jsonl(log_path, rec, fsync=False)
-        if cfg.eval_snapshot_every and it % cfg.eval_snapshot_every == 0:
+        if cfg.eval_snapshot_every and (it % cfg.eval_snapshot_every == 0 or it == cfg.total_iterations):
             snap_dir.mkdir(parents=True, exist_ok=True)
             tmp = snap_dir / f"pi_it{it:08d}.pt.tmp"
             meta = {"iteration": it, "agent_steps": steps, "policy_version": col.policy_version}
@@ -367,8 +374,7 @@ def train(
                 col.sync_weights(learner.policy, learner.version)
                 pending_stats = stats_late
             # Sain si la dernière mise à jour (vue ici en overlap, par la garde sinon) et les poids sont finis.
-            healthy = _healthy(stats_late, learner) and gstate.kl_streak == 0
-            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=healthy)
+            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=_ckpt_healthy(stats_late))
             last_ckpt = time.monotonic()
             if pending_stats is not None:
                 pending["stats"] = pending_stats
