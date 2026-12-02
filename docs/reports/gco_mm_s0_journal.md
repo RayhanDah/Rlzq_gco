@@ -1,0 +1,41 @@
+# Journal du run `gco_mm_s0` (ADR-017)
+
+## Session 1 — 2026-12-02
+| Élément | Valeur |
+|---|---|
+| Kernel | `rlgco-gco-mm-s0-t4` v3, Kaggle `NvidiaTeslaT4` (4 vCPU, 2 × T4), commit b80a865 |
+| Lancement | `kaggle_long.py --run gco_mm_s0 start --push`, 2026-12-02 01 h 41 UTC, pack it. 60 |
+| Durée | 39 920 s au total, dont build CUDA 978 s et entraînement 38 906 s ; arrêt par `--max-hours`, code 0 |
+| Itérations | 60 → 22 127 (7 830 479 776 pas appris, 39 % des 20B) |
+| Débit | médiane 200,6k pas appris/s (p10 191,4k, p90 212,7k) ; 212k sur les 2 000 premières it., 196k sur les dernières |
+| Gardes | aucun STOP, aucune restauration ; KL > 0,05 sur 5 it. isolées (max 0,196 à l'it. 73) ; entropie min 4,04 (ln 90 = 4,50) ; 91 `grad_norm` infinis (dépassements fp16, pas sautés par le scaler) |
+| Relais | `fetch`, `sync --apply` (60 → 22 127, 12 fichiers), `pack --push` (it. 22 127, sha 88b59cba) |
+
+Le débit baisse d'environ 8 % au fil de la session ; cause non établie. En self-play, la part d'épisodes finis par un
+but passe de 4,5 % (2 000 premières it.) à 13,4 % (2 000 dernières), le reste étant tronqué par le no-touch.
+
+### Évaluation contre l'aléatoire
+Commande, pour chaque instantané : `ROCKETGPU_PY_DIR=vendor/build/rocketgpu-cpu-v141/python
+ROCKETGPU_COLLISION_MESH_DIR=vendor/collision_meshes .venv/Scripts/python scripts/eval_gpu.py --policy
+checkpoints/gco_mm_s0/eval_snapshots/pi_itNNNNNNNN.pt --modes 1,2,3 --arenas 128 --episodes-per-arena 4 --out
+runs/gco_mm_s0_eval/pi_itNNNNNNNN.json`. Graine par défaut, mode `sample`, 512 épisodes par mode, laptop CPU
+(RocketGPU 1.4.1 CPU), 2026-12-02. IC de Wilson à 95 % : ± 4 points environ autour de 50 %.
+
+| Instantané | Pas appris | 1v1 V / D / touche | 2v2 V / D / touche | 3v3 V / D / touche |
+|---|---|---|---|---|
+| it. 2 826 | 1,0B | 9,4 / 1,0 / 37,3 % | 11,7 / 2,0 / 49,2 % | 16,4 / 2,5 / 66,4 % |
+| it. 5 652 | 2,0B | 32,4 / 1,0 / 86,1 % | 35,4 / 0,6 / 96,9 % | 38,3 / 1,2 / 98,2 % |
+| it. 8 478 | 3,0B | 49,6 / 2,1 / 90,4 % | 46,3 / 0,6 / 95,1 % | 50,0 / 0,8 / 97,9 % |
+| it. 11 304 | 4,0B | 64,3 / 2,5 / 97,7 % | 57,4 / 1,2 / 99,2 % | 48,6 / 0,6 / 100 % |
+| it. 14 130 | 5,0B | 61,3 / 2,7 / 97,1 % | **70,3** / 0,8 / 99,2 % | **68,9** / 0,4 / 100 % |
+| it. 16 956 | 6,0B | 34,6 / 2,3 / 95,5 % | 46,1 / 0,8 / 97,5 % | 47,7 / 0,2 / 99,0 % |
+| it. 19 782 | 7,0B | 58,2 / 7,8 / 99,2 % | 65,0 / 3,5 / 99,8 % | 62,1 / 1,4 / 100 % |
+
+Lecture :
+- Progrès net jusqu'à 5B dans les trois modes. Le premier contact, bloquant de la 4a (9–14 % de touche à 1B), est
+  acquis vers 2B ; il dépasse 97 % à 4B.
+- **Creux à 6B** dans les trois modes (− 14 à − 27 points de victoire, au-delà des IC), rattrapé en partie à 7B. Les
+  défaites contre l'aléatoire montent à 7,8 % en 1v1 à 7B. Ces deux signaux viennent d'un seul point de mesure chacun :
+  à suivre sur les instantanés de la session 2.
+- La comparaison avec `long_s0` (34,3 % de victoires en 1v1 à 7,5B) n'est pas faite à protocole égal : éval v1 et
+  autre nombre d'épisodes. Le critère de succès d'ADR-017 passe par le tête-à-tête `scripts/eval.py`, pas par ce tableau.
