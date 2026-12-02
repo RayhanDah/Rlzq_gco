@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 
 from actions.table import ACTION_TABLE
+from env.initial_states import InitialStates, InitialStateSampler
 from obs.state import N_PADS, default_car_team
 from obs.tokens import TokenObsBuilder
 from obs.torch_builder import TorchObsBuilder, TorchState
@@ -102,6 +103,7 @@ class GpuEnv:
         no_touch_s: float | None = None,
         obs_version: int = 1,
         seed: int = 0,
+        p_kick: float = 1.0,
         py_dir: str | None = None,
         mesh_dir: str | None = None,
     ) -> None:
@@ -173,6 +175,13 @@ class GpuEnv:
             "pad": views.field_arrays(self.sim, "boost_pad_states"),
         }
         self._alias: dict[tuple[str, str], Any] = {}
+        # États génériques (spec §2.3, ADR-018) : tirés sur l'hôte, posés après le kickoff des arènes concernées.
+        self.sampler = InitialStateSampler(self.n_cars, p_kick, seed=int(seed) * 1_000_003 + 17)
+        self.generic_starts = 0
+        """Nombre cumulé d'épisodes démarrés sur un état générique (journal)."""
+        self._scratch: Any = None  # BatchSim de canonicalisation (créé au premier état générique)
+        self._car_dtype = views.state_dtype("car_states")
+        self._ball_dtype = views.state_dtype("ball_states")
         self._scores = self._read_scores()
         self._hit_ticks = self._read_hit_ticks()
 
@@ -262,9 +271,86 @@ class GpuEnv:
         self._cmd_words[:, CMD_KICKOFF_SEED_WORD] = seeds
         self.sim.apply_env_commands_device(self._cmd.data_ptr(), self.n_envs, 0)
         self._cmd[:, CMD_RESET_TO_KICKOFF] = 0
+        if self.sampler.p_kick < 1.0:  # p_kick = 1 (GCO-S) : aucun tirage, aucune synchronisation hôte
+            arenas = done.nonzero().flatten().cpu().numpy()
+            if arenas.size:
+                draw = self.sampler.sample(int(arenas.size))
+                if draw.generic is not None:
+                    self._set_states(arenas[draw.generic_mask], draw.generic)
+                    self.generic_starts += int(draw.generic_mask.sum())
         self.ep_ticks.masked_fill_(done, 0)
         self.ticks_since_touch.masked_fill_(done, 0)
         self.prev_actions.view(self.n_envs, self.n_cars).masked_fill_(done[:, None], -1)
+
+    def _download(self, name: str, dtype: Any, count: int, sim: Any = None) -> Any:
+        out = np.zeros(count, dtype=dtype)
+        (sim or self.sim).download_state_array(name, out.ctypes.data, count, 0)
+        return out
+
+    def _set_states(self, arenas: Any, states: InitialStates) -> None:
+        """Pose `states` (K arènes, après leur kickoff) sur les arènes `arenas` (K,) d'indices croissants.
+
+        RocketGPU 1.4.1 n'importe un état public (`PublicState` : bt recalculés, historique remis à zéro, orientation
+        canonique ; rocketgpu.cpp:355-371, 2952-2987) que sur un préfixe [0, n) du tableau : appliqué au tableau entier,
+        il perturberait les arènes en cours. Les K arènes passent donc par un second `BatchSim` (`_scratch`) : leurs
+        structures (état d'après kickoff, champs publics remplacés comme dans `env.sim_adapter.set_states`) y sont
+        canonicalisées en préfixe, relues, puis recopiées octet pour octet dans le simulateur principal
+        (`PreserveInternal`), qui garde inchangées les autres arènes. Écart connu : l'amorçage des plans du monde de la
+        balle (`PrimeImportedBallWorldPlanes`, tampon du solveur) reste dans `_scratch` ; une balle posée contre une
+        paroi y entre en contact au tick suivant.
+        """
+        k, c = int(arenas.size), self.n_cars
+        states.check_shapes(c)
+        if states.n_arenas != k:
+            raise ValueError(f"{states.n_arenas} états pour {k} arènes")
+        if self._scratch is None:
+            rg = self._rg
+            cfg = rg.SimConfig()
+            cfg.env_count = self.n_envs
+            cfg.max_cars_per_env = c
+            self._scratch = rg.BatchSim(cfg)
+            self._scratch.set_env_car_count([c] * self.n_envs)
+            self._scratch.set_teams([rg.Team.Blue if t == 0 else rg.Team.Orange for t in self.car_team] * self.n_envs)
+            self._scratch.reset_to_kickoff(1)
+        cars = self._download("car_states", self._car_dtype, self.n_agents)
+        balls = self._download("ball_states", self._ball_dtype, self.n_envs)
+        car_rows = (arenas[:, None] * c + np.arange(c)[None, :]).reshape(-1)
+        sub = cars[car_rows].copy().reshape(k, c)
+        sub["pos"] = states.car_pos
+        sub["rot"] = states.car_quat
+        sub["vel"] = states.car_vel
+        sub["ang_vel"] = states.car_ang_vel
+        sub["boost"] = states.car_boost
+        sub["is_on_ground"] = states.car_on_ground
+        sub["air_state"] = np.where(states.car_on_ground != 0, 0, 4)  # 0 OnGround, 4 InAir (cf. sim_adapter)
+        sub["has_jumped"] = states.car_has_jumped
+        sub["has_double_jumped"] = states.car_has_double_jumped
+        sub["has_flipped"] = states.car_has_flipped
+        sub["air_time_since_jump"] = states.car_air_time_since_jump
+        sub["air_time"] = states.car_air_time_since_jump
+        sub["basis_authoritative"] = 0
+        sub["tick_count_since_update"] = 0
+        sub["pad_frame_pos_valid"] = 0
+        sub["boost_pad_touching"] = 0
+        bsub = balls[arenas].copy()
+        bsub["pos"] = states.ball_pos
+        bsub["vel"] = states.ball_vel
+        bsub["ang_vel"] = states.ball_ang_vel
+        bsub["basis_forward"] = (1.0, 0.0, 0.0)
+        bsub["basis_right"] = (0.0, 1.0, 0.0)
+        bsub["basis_up"] = (0.0, 0.0, 1.0)
+        bsub["basis_authoritative"] = 1
+        bsub["sleeping"] = 0
+        bsub["deactivation_time"] = 0.0
+        bsub["constrained_2d"] = 0
+        flat = np.ascontiguousarray(sub.reshape(-1))
+        bflat = np.ascontiguousarray(bsub)
+        self._scratch.upload_state_array("car_states", flat.ctypes.data, k * c, False, 0)  # PublicState, préfixe
+        self._scratch.upload_state_array("ball_states", bflat.ctypes.data, k, False, 0)
+        cars[car_rows] = self._download("car_states", self._car_dtype, k * c, self._scratch)
+        balls[arenas] = self._download("ball_states", self._ball_dtype, k, self._scratch)
+        self.sim.upload_state_array("car_states", cars.ctypes.data, self.n_agents, True, 0)  # PreserveInternal
+        self.sim.upload_state_array("ball_states", balls.ctypes.data, self.n_envs, True, 0)
 
     def reset_all(self) -> None:
         """Toutes les arènes au kickoff (reprise, restauration), compteurs remis à zéro."""

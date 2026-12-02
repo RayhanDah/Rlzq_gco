@@ -11,7 +11,8 @@ durée de session, mode essai). Le kernel ne possède aucun identifiant Kaggle e
    `--stop-at N`) ; un SIGINT déclenche un checkpoint propre ;
 4. quoi qu'il arrive, archive le run dans /kaggle/working/bundle.tar et écrit relay-out.json (empreinte, itération,
    statut), récupérés par `kaggle_long.py fetch`.
-Mode smoke (CONFIG["smoke"]) : build CUDA puis 20 itérations d'un petit mélange sur 2 T4, sans dataset ni reprise.
+Mode smoke (CONFIG["smoke"]) : build CUDA puis 60 itérations du mélange réel sur 2 T4 (états génériques dès la 30e,
+ADR-018), sans dataset ni reprise.
 """
 
 from __future__ import annotations
@@ -36,8 +37,10 @@ RELAY = Path("/tmp/relay")  # runs/ et checkpoints/ du run pendant la session (a
 BUNDLE_MANIFEST = "long-bundle.json"
 RG141 = "506bb8ab02909beedaab4cf6e510e1b59254e197"  # RocketGPU 1.4.1 (miroir de kaggle/probe/probe_kernel.py)
 RG141_PATCH = "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch"
-SMOKE_ARGS = ["--name", "smoke", "--iters", "20", "--arenas", "1:256,2:128,3:86", "--learner-device", "cuda:1",
-              "--overlap", "--eval-snapshot-every", "10"]  # fmt: skip
+# Mélange réel d'ADR-017 ; it. 0-29 en GCO-S puis 30-59 avec 80 % d'états génériques (ADR-018) : coût mesuré du chemin.
+SMOKE_ARGS = ["--name", "smoke", "--iters", "60", "--arenas", "1:2048,2:1024,3:683", "--learner-device", "cuda:1",
+              "--overlap", "--eval-snapshot-every", "30", "--generic-from-it", "30", "--p-kick-start", "0.2",
+              "--p-kick-end", "0.2"]  # fmt: skip
 BUNDLE_TAR = "bundle.tar"
 T0 = time.time()
 REPORT: dict[str, object] = {"steps": {}}

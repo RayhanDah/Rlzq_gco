@@ -306,3 +306,64 @@ def test_stop_right_after_a_periodic_checkpoint_sees_the_joined_stats(
     train(cfg, GpuEnv, tmp_path / "run", tmp_path / "ck", log=lambda m: None, stop=lambda it: it >= 3)
     healthy = CheckpointManager(tmp_path / "ck").load_latest(healthy_only=True)
     assert healthy is not None and healthy[1]["iteration"] < 3
+
+
+def test_gco_s_config_hash_is_unchanged_by_generic_fields() -> None:
+    # Les runs GCO-S d'avant ADR-018 (gco_mm_s0) doivent garder leur hash : champs génériques hors hash à 0.
+    from training.checkpoint import hash_config
+    from training.gpu_run import GENERIC_FIELDS, RUNTIME_ONLY, config_hash
+
+    cfg = _cfg(3)
+    data = {k: v for k, v in dataclasses.asdict(cfg).items() if k not in RUNTIME_ONLY and k not in GENERIC_FIELDS}
+    assert config_hash(cfg) == hash_config(data)
+    assert config_hash(dataclasses.replace(cfg, generic_from_it=2)) != config_hash(cfg)
+
+
+def test_p_kick_schedule_is_one_before_switch_then_linear() -> None:
+    cfg = dataclasses.replace(_cfg(10), generic_from_it=4, p_kick_start=0.2, p_kick_end=0.8)
+    assert [cfg.p_kick(i) for i in (0, 3)] == [1.0, 1.0]
+    assert cfg.p_kick(4) == pytest.approx(0.2)
+    assert cfg.p_kick(7) == pytest.approx(0.5)
+    assert cfg.p_kick(10) == pytest.approx(0.8)
+    assert _cfg(10).p_kick(9) == 1.0
+
+
+def test_generic_amendment_resumes_a_gco_s_run_only_from_its_checkpoint(sim_ok: None, tmp_path: Path) -> None:
+    # Arrange : run GCO-S arrêté à l'itération 2.
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    train(_cfg(6), GpuEnv, run, ck, log=lambda m: None, stop=lambda it: it >= 2)
+    # Act / Assert : un amendement qui réécrirait le passé (génériques dès l'it. 1) est refusé.
+    with pytest.raises(ValueError, match="hash"):
+        train(dataclasses.replace(_cfg(6), generic_from_it=1), GpuEnv, run, ck, log=lambda m: None)
+    # Act : amendement dès l'itération du checkpoint (2) ; puis une session de plus avec la même config amendée.
+    amended = dataclasses.replace(_cfg(6), generic_from_it=2, p_kick_start=0.0, p_kick_end=0.0)
+    logs: list[str] = []
+    train(amended, GpuEnv, run, ck, log=logs.append, stop=lambda it: it >= 4)
+    rec = train(amended, GpuEnv, run, ck, log=lambda m: None)
+    # Assert : reprise acceptée et journalisée, départs génériques comptés, run mené au bout sans trou.
+    assert any("amendement ADR-018" in m for m in logs)
+    lines = [json.loads(x) for x in (run / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [x["iteration"] for x in lines] == [0, 1, 2, 3, 4, 5]
+    assert all("p_kick" not in x for x in lines[:2])
+    assert all(x["p_kick"] == 0.0 for x in lines[2:])
+    assert all(x["generic_starts"] >= 0 for x in lines[2:])
+    # épisodes trop courts pour finir en 4 it. de test : les départs génériques sont ceux du redémarrage de reprise
+    _p, state = CheckpointManager(ck, keep=3).load_latest(healthy_only=True)
+    assert sum(state["collector"]["generic_starts"]) > 0
+    assert rec["iteration"] == 5
+
+
+def test_initial_sampler_state_is_restored_exactly(sim_ok: None, tmp_path: Path) -> None:
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    cfg = dataclasses.replace(_cfg(3), generic_from_it=1, p_kick_start=0.5, p_kick_end=0.5)
+    train(cfg, GpuEnv, run, ck, log=lambda m: None)
+    _path, state = CheckpointManager(ck, keep=3).load_latest(healthy_only=True)
+    col, learner, sp = build(cfg, GpuEnv)
+    # Act
+    _restore(state, col, learner, sp)
+    # Assert : générateurs des états génériques = ceux du checkpoint (p_kick = 1 à la construction : le kickoff de
+    # restauration ne tire rien), compteurs repris.
+    saved = state["collector"]["initial_samplers"]
+    assert [e.sampler.state_dict()["rng"] for e in col.envs] == [x["rng"] for x in saved]
+    assert [e.generic_starts for e in col.envs] == state["collector"]["generic_starts"]
+    assert sum(state["collector"]["generic_starts"]) > 0

@@ -82,6 +82,19 @@ class GpuTrainConfig:
     checkpoint_every_s: float = 1200.0  # ≤ 20 min (Kaggle)
     max_hours: float = 0.0  # 0 : pas de limite horaire
     eval_snapshot_every: int = 0  # instantané de π pour l'éval hors ligne toutes les N itérations (0 : aucun)
+    # États initiaux génériques (spec §2.3, GCO-std ; ADR-018) : à partir de l'itération `generic_from_it` (0 : jamais,
+    # GCO-S), p_kick va linéairement de `p_kick_start` à `p_kick_end` à la dernière itération.
+    generic_from_it: int = 0
+    p_kick_start: float = 0.2
+    p_kick_end: float = 0.8
+
+    def p_kick(self, it: int) -> float:
+        """Proportion de kickoffs parmi les départs d'épisode à l'itération `it`."""
+        g = self.generic_from_it
+        if g <= 0 or it < g:
+            return 1.0
+        frac = min(1.0, (it - g) / max(1, self.total_iterations - g))
+        return self.p_kick_start + (self.p_kick_end - self.p_kick_start) * frac
 
     def ppo(self) -> PPOConfig:
         return PPOConfig(
@@ -110,6 +123,8 @@ class GpuTrainConfig:
 
 
 RUNTIME_ONLY = ("max_hours", "checkpoint_every_s", "eval_snapshot_every")
+GENERIC_FIELDS = ("generic_from_it", "p_kick_start", "p_kick_end")
+"""Champs d'ADR-018 : hors du hash tant que `generic_from_it` = 0, pour que les runs GCO-S d'avant gardent leur hash."""
 KILLED = "KILLED"
 """Fichier écrit dans le dossier du run par un STOP de garde (K2, K3, K5) : la reprise est refusée tant qu'il existe
 (décision humaine requise, ADR-014 D4 / ADR-017 D4)."""
@@ -118,7 +133,20 @@ KILLED = "KILLED"
 
 def config_hash(cfg: GpuTrainConfig) -> str:
     data = {k: v for k, v in dataclasses.asdict(cfg).items() if k not in RUNTIME_ONLY}
+    if cfg.generic_from_it == 0:
+        for k in GENERIC_FIELDS:
+            data.pop(k)
     return hash_config(data)
+
+
+def _resume_allowed(cfg: GpuTrainConfig, saved_hash: str, it: int) -> bool:
+    """Reprise permise : même configuration, ou amendement d'ADR-018 (seuls les champs `GENERIC_FIELDS` diffèrent
+    d'un run GCO-S, et les états génériques commencent au plus tôt à l'itération du checkpoint : le passé est
+    inchangé)."""
+    if saved_hash == config_hash(cfg):
+        return True
+    base = dataclasses.replace(cfg, generic_from_it=0)
+    return cfg.generic_from_it >= it and saved_hash == config_hash(base)
 
 
 class TrainingAborted(RuntimeError):
@@ -197,6 +225,8 @@ def _state(
             "generator": col.generator.get_state(),
             "policy_version": col.policy_version,
             "kickoff_resets": [e._resets for e in col.envs],  # suite des graines de kickoff, par mode
+            "initial_samplers": [e.sampler.state_dict() for e in col.envs],  # états génériques (ADR-018)
+            "generic_starts": [e.generic_starts for e in col.envs],
         },
         "rng": {"torch": torch.get_rng_state(), "python_v": py_state[0], "python": list(py_state[1])},
     }
@@ -210,11 +240,22 @@ def _restore(state: Any, col: GpuCollector, learner: GpuLearner, sp: LaneSelfPla
     col.generator.set_state(state["collector"]["generator"].cpu())  # set_state n'accepte qu'un ByteTensor CPU
     for env, resets in zip(col.envs, state["collector"]["kickoff_resets"], strict=True):
         env._resets.copy_(resets.to(env.device))
+    for env, sampler in zip(col.envs, state["collector"].get("initial_samplers", []), strict=False):
+        p_kick = env.sampler.p_kick  # fixé par le calendrier de l'appelant, pas par le checkpoint
+        env.sampler.load_state_dict(sampler)
+        env.sampler.set_p_kick(p_kick)
+    for env, n in zip(col.envs, state["collector"].get("generic_starts", []), strict=False):
+        env.generic_starts = int(n)
     torch.set_rng_state(state["rng"]["torch"].cpu())
     random.setstate((int(state["rng"]["python_v"]), tuple(int(x) for x in state["rng"]["python"]), None))
     col.sync_weights(learner.policy, learner.version)
     col.restart()
     return int(state["iteration"]), int(state["agent_steps"])
+
+
+def _set_p_kick(col: GpuCollector, p_kick: float) -> None:
+    for env in col.envs:
+        env.sampler.set_p_kick(p_kick)
 
 
 def _healthy(stats: dict[str, float], learner: GpuLearner) -> bool:
@@ -248,8 +289,11 @@ def train(
     it, steps = 0, 0
     if resume and (found := mgr.load_latest(healthy_only=True)) is not None:
         path, state = found
-        if state["train_config_hash"] != config_hash(cfg):
+        if not _resume_allowed(cfg, state["train_config_hash"], int(state["iteration"])):
             raise ValueError(f"{path.name} : configuration différente (hash) ; reprise refusée")
+        if state["train_config_hash"] != config_hash(cfg):
+            log(f"amendement ADR-018 : états génériques à partir de l'itération {cfg.generic_from_it}")
+        _set_p_kick(col, cfg.p_kick(int(state["iteration"])))
         it, steps = _restore(state, col, learner, sp)
         gstate = GuardState(**state.get("guards", {}))  # restaurations cumulées sur tout le run
         log(f"reprise de {path.name} : itération {it}, {steps} pas agents")
@@ -305,6 +349,9 @@ def train(
             mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=_ckpt_healthy(stats_stop))
             log(f"{why} : checkpoint itération {it}")
             break
+        p_kick = cfg.p_kick(it)
+        _set_p_kick(col, p_kick)
+        generic_before = sum(e.generic_starts for e in col.envs)
         t0 = time.perf_counter()
         batch = col.collect()
         ep = col.pop_stats()
@@ -323,6 +370,9 @@ def train(
         wall = time.perf_counter() - t0
         rec = {"iteration": it, "agent_steps": steps, "collect_s": t_col, "wall_s": wall}
         rec["learned_sps"] = n_learn * cfg.steps / wall
+        if cfg.generic_from_it:
+            rec["p_kick"] = p_kick
+            rec["generic_starts"] = sum(e.generic_starts for e in col.envs) - generic_before
         rec.update(ep)
         rec.update(sp_stats)
         rec.update(stats)
@@ -356,6 +406,7 @@ def train(
             found = mgr.load_latest(healthy_only=True)
             if found is None:
                 raise TrainingAborted(f"garde : {rec['guard']} ; aucun checkpoint sain")
+            _set_p_kick(col, cfg.p_kick(int(found[1]["iteration"])))
             it, steps = _restore(found[1], col, learner, sp)  # gstate garde les compteurs de restauration
             log(f"garde : {rec['guard']} ; restauration de {found[0].name}")
             continue
