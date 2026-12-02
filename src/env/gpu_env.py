@@ -287,6 +287,21 @@ class GpuEnv:
         (sim or self.sim).download_state_array(name, out.ctypes.data, count, 0)
         return out
 
+    def prepare_generic(self) -> None:
+        """Alloue la `BatchSim` de canonicalisation de `_set_states` (autant d'arènes que la sim principale). À appeler
+        au démarrage d'un run qui tirera des états génériques : un manque de mémoire tombe alors avant l'apprentissage,
+        pas au premier départ générique (revue ADR-018, M2)."""
+        if self._scratch is not None:
+            return
+        rg, c = self._rg, self.n_cars
+        cfg = rg.SimConfig()
+        cfg.env_count = self.n_envs
+        cfg.max_cars_per_env = c
+        self._scratch = rg.BatchSim(cfg)
+        self._scratch.set_env_car_count([c] * self.n_envs)
+        self._scratch.set_teams([rg.Team.Blue if t == 0 else rg.Team.Orange for t in self.car_team] * self.n_envs)
+        self._scratch.reset_to_kickoff(1)
+
     def _set_states(self, arenas: Any, states: InitialStates) -> None:
         """Pose `states` (K arènes, après leur kickoff) sur les arènes `arenas` (K,) d'indices croissants.
 
@@ -303,15 +318,7 @@ class GpuEnv:
         states.check_shapes(c)
         if states.n_arenas != k:
             raise ValueError(f"{states.n_arenas} états pour {k} arènes")
-        if self._scratch is None:
-            rg = self._rg
-            cfg = rg.SimConfig()
-            cfg.env_count = self.n_envs
-            cfg.max_cars_per_env = c
-            self._scratch = rg.BatchSim(cfg)
-            self._scratch.set_env_car_count([c] * self.n_envs)
-            self._scratch.set_teams([rg.Team.Blue if t == 0 else rg.Team.Orange for t in self.car_team] * self.n_envs)
-            self._scratch.reset_to_kickoff(1)
+        self.prepare_generic()
         cars = self._download("car_states", self._car_dtype, self.n_agents)
         balls = self._download("ball_states", self._ball_dtype, self.n_envs)
         car_rows = (arenas[:, None] * c + np.arange(c)[None, :]).reshape(-1)

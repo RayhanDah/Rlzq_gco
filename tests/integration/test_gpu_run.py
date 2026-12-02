@@ -367,3 +367,13 @@ def test_initial_sampler_state_is_restored_exactly(sim_ok: None, tmp_path: Path)
     assert [e.sampler.state_dict()["rng"] for e in col.envs] == [x["rng"] for x in saved]
     assert [e.generic_starts for e in col.envs] == state["collector"]["generic_starts"]
     assert sum(state["collector"]["generic_starts"]) > 0
+
+
+@pytest.mark.parametrize("generic_from_it", [0, 3])
+def test_scratch_sim_is_allocated_at_build_when_generic_is_scheduled(sim_ok: None, generic_from_it: int) -> None:
+    # Revue ADR-018 M2 : la sim auxiliaire doit exister dès la construction (OOM au démarrage, pas à l'itération N).
+    cfg = dataclasses.replace(_cfg(6), generic_from_it=generic_from_it)
+    # Act
+    col, _learner, _sp = build(cfg, GpuEnv)
+    # Assert
+    assert all((e._scratch is not None) == bool(generic_from_it) for e in col.envs)

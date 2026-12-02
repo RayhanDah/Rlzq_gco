@@ -64,6 +64,12 @@ branchement dans l'env tout GPU (`src/env/gpu_env.py`), où RocketGPU 1.4.1 n'of
   `long_s0` (GCO-S) le mentionner.
 - Les éval contre l'aléatoire et le tournoi partent toujours de kickoffs : elles restent comparables d'un instantané à
   l'autre.
+- Revue (APPROVE, 2026-12-02) :
+  - M2 corrigé : la sim auxiliaire est allouée dès `build` quand `generic_from_it` > 0, donc un manque de mémoire tombe
+    au démarrage ;
+  - M1 (copies complètes à chaque reset) est l'objet du smoke T4 ;
+  - M3 reste accepté : une restauration de garde vers un checkpoint antérieur à l'amendement garde l'état avancé du
+    sampler. Le résultat reste correct, mais pas reproductible bit à bit dans ce cas.
 - Critères de révision :
   - le smoke T4 montre un surcoût de débit > 15 % : on réduit les transferts complets avant la session 3, ou on
     reporte ;

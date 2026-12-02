@@ -198,6 +198,9 @@ def build(cfg: GpuTrainConfig, make_env: Callable[..., Any]) -> tuple[GpuCollect
     )
     sp.add_snapshot(policy, 0)
     col = GpuCollector(envs, actor, cfg.steps, selfplay=sp, amp=cfg.amp, seed=cfg.seed + 1)
+    if cfg.generic_from_it:
+        for env in envs:
+            env.prepare_generic()
     learner = GpuLearner(policy, value, cfg.ppo(), l_dev, amp=cfg.amp, seed=cfg.seed + 2, compile=cfg.compile)
     return col, learner, sp
 
