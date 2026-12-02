@@ -11,6 +11,7 @@ durée de session, mode essai). Le kernel ne possède aucun identifiant Kaggle e
    `--stop-at N`) ; un SIGINT déclenche un checkpoint propre ;
 4. quoi qu'il arrive, archive le run dans /kaggle/working/bundle.tar et écrit relay-out.json (empreinte, itération,
    statut), récupérés par `kaggle_long.py fetch`.
+Toute session d'entraînement commence par ce smoke (≈ 3 min, estimé) et s'arrête s'il échoue.
 Mode smoke (CONFIG["smoke"]) : build CUDA puis 60 itérations du mélange réel sur 2 T4 (états génériques dès la 30e,
 ADR-018), sans dataset ni reprise.
 """
@@ -247,10 +248,15 @@ def main() -> int:
         env = setup()
         train = [py, "scripts/train_gpu.py", "--run-root", str(RELAY / "runs")]
         train += ["--ckpt-root", str(RELAY / "checkpoints")]
+        smoke = [*train, *SMOKE_ARGS, "--run-root", str(WORK / "smoke_runs"), "--ckpt-root", str(WORK / "smoke_ckpt")]
         if CONFIG["smoke"]:
-            ok = step("smoke", [*train, *SMOKE_ARGS, "--run-root", str(WORK / "smoke_runs")], 1800, cwd=APP, env=env)
+            ok = step("smoke", smoke, 1800, cwd=APP, env=env)
             REPORT["status"] = "smoke_ok" if ok else "smoke_failed"
             return 0
+        # Smoke préalable sur le même commit et le même matériel (règle 5 de CLAUDE.md), décompté de la session.
+        if not step("smoke", smoke, 1800, cwd=APP, env=env):
+            raise SystemExit("smoke préalable en échec : session d'entraînement non lancée")
+        REPORT["preflight_smoke"] = "ok"
         manifest = restore_bundle()
         REPORT["start_iteration"] = manifest.get("iteration")
         margin_s = float(str(CONFIG["margin_s"]))

@@ -125,3 +125,35 @@ def test_first_sync_writes_a_run_that_did_not_exist(kl: ModuleType, tmp_path: Pa
     assert summary["iteration_after"] == 30 and (r_root / "gco_mm_s0" / "train.jsonl").is_file()
     latest = CheckpointManager(c_root / "gco_mm_s0").load_latest(healthy_only=True)
     assert latest is not None and latest[1]["iteration"] == 30
+
+
+@pytest.mark.parametrize("smoke_ok", [True, False])
+def test_training_session_runs_a_preflight_smoke_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, smoke_ok: bool
+) -> None:
+    # Arrange : session d'entraînement (pas de mode smoke) ; setup, bundle et commandes simulés.
+    k = _kernel(tmp_path, {"sha256": None}, monkeypatch)
+    cfg = {"run": "gco_mm_s0", "commit": "c0ffee", "smoke": False, "session_s": 3600, "margin_s": 300,
+           "train_args": ["--name", "gco_mm_s0"]}  # fmt: skip
+    monkeypatch.setattr(k, "CONFIG", cfg)
+    monkeypatch.setattr(k, "setup", lambda: {})
+    monkeypatch.setattr(k, "restore_bundle", lambda: {"iteration": 7})
+    monkeypatch.setattr(k, "archive_run", lambda: None)
+    calls: list[tuple[str, list[str]]] = []
+
+    def fake_step(name: str, cmd: list[str], *_a: Any, **_kw: Any) -> bool:
+        calls.append((name, cmd))
+        return smoke_ok if name == "smoke" else True
+
+    monkeypatch.setattr(k, "step", fake_step)
+    # Act
+    assert k.main() == 0
+    # Assert : smoke (hors du relais) avant l'entraînement ; un smoke rouge empêche la session.
+    names = [n for n, _ in calls]
+    assert names[0] == "smoke" and str(k.WORK) in " ".join(calls[0][1])
+    smoke_cmd = calls[0][1]
+    assert smoke_cmd[len(smoke_cmd) - smoke_cmd[::-1].index("--ckpt-root")].startswith(str(k.WORK))
+    if smoke_ok:
+        assert names == ["smoke", "train_gpu"] and k.REPORT["status"] == "paused"
+    else:
+        assert names == ["smoke"] and k.REPORT["status"] == "error"
