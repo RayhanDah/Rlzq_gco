@@ -39,3 +39,21 @@ Lecture :
   à suivre sur les instantanés de la session 2.
 - La comparaison avec `long_s0` (34,3 % de victoires en 1v1 à 7,5B) n'est pas faite à protocole égal : éval v1 et
   autre nombre d'épisodes. Le critère de succès d'ADR-017 passe par le tête-à-tête `scripts/eval.py`, pas par ce tableau.
+
+### Tournoi 1v1 entre instantanés (2026-12-02)
+Round-robin des 7 instantanés et du dernier instantané d'éval de `long_s0` (it. 174 382, 9,4B, 1v1 seul) :
+`scripts/eval.py --a <A> --b <B> --episodes 4000 --n-envs 128 --seed 0` (préfixe `v2:` pour `gco_mm_s0`), mode
+`sample`, kickoff → premier but, côtés échangés par paire ; RocketGPU 1.4.1 CPU sur le laptop, commit 518be90.
+Sorties : `runs/gco_mm_s0_tournament/`. Elo de Bradley-Terry sur les parties décisives (nuls exclus), ancré sur 1B.
+
+| Instantané | 1B | 2B | 3B | 4B | 5B | 6B | 7B | `long_s0` 9,4B |
+|---|---|---|---|---|---|---|---|---|
+| Elo BT | 0 | +406 | +503 | +544 | +617 | +616 | **+748** | +670 |
+
+- Chaque instantané bat tous les précédents en tête-à-tête, IC 95 % hors de 0 pour les 21 paires, 6B sur 5B compris
+  (+51 [+16, +85]). Le creux à 6B vu contre l'aléatoire n'est pas une régression.
+- **7B bat `long_s0` : +99 Elo décisif [+62, +140]** (225 V, 3 648 N, 127 D). 4B, 5B et 6B perdent contre lui
+  (− 117, − 70, − 62).
+- Ce n'est pas encore le critère de succès d'ADR-017 : l'étalon doit être le *meilleur* instantané de `long_s0` (pas
+  encore choisi, ici le dernier) et le test un SPRT +100 Elo pré-enregistré, sur l'instantané final.
+- Nuls : 82 à 92 % entre instantanés d'au moins 2B.
