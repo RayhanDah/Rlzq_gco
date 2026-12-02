@@ -16,7 +16,7 @@ torch = pytest.importorskip("torch")
 
 from env.gpu_env import GpuEnv, GpuSimUnavailableError  # noqa: E402
 from training.checkpoint import CheckpointManager  # noqa: E402
-from training.gpu_run import GpuTrainConfig, _restore, build, train  # noqa: E402
+from training.gpu_run import KILLED, GpuTrainConfig, TrainingAborted, _restore, build, train  # noqa: E402
 
 
 def _cfg(iters: int) -> GpuTrainConfig:
@@ -177,3 +177,77 @@ def test_light_learner_widths_are_consistent_across_policy_copies(sim_ok: None) 
         lane.load_state_dict(learner.policy.state_dict())  # strict
     b = col.collect()
     assert learner.update(b)["n_samples"] > 0
+
+
+def _patch_stats(monkeypatch, **override: float) -> None:
+    """Chaque mise à jour rend ses vraies statistiques, puis `override` (simule une dérive mesurée par la garde)."""
+    from training import gpu_ppo
+
+    real = gpu_ppo.GpuLearner.update
+
+    def patched(self, batch):
+        return {**real(self, batch), **override}
+
+    monkeypatch.setattr(gpu_ppo.GpuLearner, "update", patched)
+
+
+def test_entropy_collapse_stops_and_blocks_resume(sim_ok: None, tmp_path: Path, monkeypatch) -> None:
+    # Arrange : entropie à 0,1 (< 10 % de ln 90 ≈ 0,45), avant le jalon d'armement de K3 (K2 d'ADR-005 D6).
+    _patch_stats(monkeypatch, entropy=0.1)
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    # Act / Assert : STOP à la 1re statistique vue, fichier KILLED, puis reprise refusée.
+    with pytest.raises(TrainingAborted, match="entropy"):
+        train(_cfg(4), GpuEnv, run, ck, log=lambda m: None)
+    killed = json.loads((run / KILLED).read_text(encoding="utf-8"))
+    assert "entropy" in killed["guard"]
+    with pytest.raises(TrainingAborted, match="reprise refusée"):
+        train(_cfg(4), GpuEnv, run, ck, log=lambda m: None)
+
+
+def test_negative_ev_stops_only_after_arming(sim_ok: None, tmp_path: Path, monkeypatch) -> None:
+    _patch_stats(monkeypatch, explained_variance=-1.0)
+    # Non armée (jalon 1B jamais atteint) : le run va au bout.
+    rec = train(_cfg(3), GpuEnv, tmp_path / "a", tmp_path / "cka", log=lambda m: None)
+    assert rec["iteration"] == 2
+    # Armée dès 0 pas, patience 2 : STOP.
+    cfg = dataclasses.replace(_cfg(5), ev_arm_steps=0, ev_patience=2)
+    with pytest.raises(TrainingAborted, match="explained_variance"):
+        train(cfg, GpuEnv, tmp_path / "b", tmp_path / "ckb", log=lambda m: None)
+
+
+def test_repeated_divergence_stops_after_consecutive_restores(sim_ok: None, tmp_path: Path, monkeypatch) -> None:
+    # Toute mise à jour est non finie : 2 restaurations de suite, puis STOP (K5).
+    _patch_stats(monkeypatch, policy_loss=float("nan"))
+    logs: list[str] = []
+    with pytest.raises(TrainingAborted, match="max_consecutive_restores"):
+        train(_cfg(6), GpuEnv, tmp_path / "run", tmp_path / "ck", log=logs.append)
+    assert sum("restauration" in m for m in logs) == 2
+
+
+def test_restore_count_survives_a_new_session(sim_ok: None, tmp_path: Path, monkeypatch) -> None:
+    from training import gpu_ppo
+
+    real = gpu_ppo.GpuLearner.update
+    calls = {"n": 0}
+
+    def flaky(self, batch):
+        calls["n"] += 1
+        out = real(self, batch)
+        if calls["n"] == 3:
+            out["policy_loss"] = float("nan")
+        return out
+
+    monkeypatch.setattr(gpu_ppo.GpuLearner, "update", flaky)
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    train(_cfg(4), GpuEnv, run, ck, log=lambda m: None)
+    state = CheckpointManager(ck).load_latest(healthy_only=True)
+    assert state is not None and state[1]["guards"]["restores_total"] == 1
+
+
+def test_eval_snapshots_are_written_every_n_iterations(sim_ok: None, tmp_path: Path) -> None:
+    cfg = dataclasses.replace(_cfg(4), eval_snapshot_every=2)
+    train(cfg, GpuEnv, tmp_path / "run", tmp_path / "ck", log=lambda m: None)
+    snaps = sorted(p.name for p in (tmp_path / "ck" / "eval_snapshots").iterdir())
+    assert snaps == ["pi_it00000002.pt", "pi_it00000004.pt"]
+    blob = torch.load(tmp_path / "ck" / "eval_snapshots" / snaps[-1], weights_only=False)
+    assert blob["iteration"] == 4 and "policy" in blob and blob["train_config"]["width"] == 32

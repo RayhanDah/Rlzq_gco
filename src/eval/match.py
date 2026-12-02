@@ -183,6 +183,13 @@ def load_policy(
     """`"random"` -> agent aléatoire ; sinon chemin d'un checkpoint (`purpose` : voir `load_checkpoint_policy`)."""
     if spec == "random":
         return RandomPolicy(seed), PolicyInfo(kind="random")
+    if spec.startswith("v2:"):  # politique v2 (attention, ADR-016) jouée en 1v1 à partir de l'obs v1 (ADR-017 D5)
+        from eval.gpu_eval import OBS_V1_1V1, V2From1v1Policy, load_v2_policy
+
+        if obs_dim != OBS_V1_1V1:
+            raise CheckpointIncompatibleError(f"politique v2 : 1v1 seulement (obs v1 {OBS_V1_1V1}), reçu {obs_dim}")
+        pi, info = load_v2_policy(spec[3:])
+        return V2From1v1Policy(pi, mode, seed), replace(info, mode=mode)
     return load_checkpoint_policy(
         spec, mode=mode, seed=seed, obs_dim=obs_dim, tick_skip=tick_skip, device=device, purpose=purpose
     )

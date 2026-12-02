@@ -1,6 +1,7 @@
 # ADR-017 — Run long multi-modes (G4) : config, budget, critères d'arrêt et de succès
 
-- Statut : proposé (présentation G4 du 2026-12-02 ; GO utilisateur requis, choix C1–C9 ouverts)
+- Statut : accepté (GO G4 de l'utilisateur le 2026-12-02 : échéance repoussée d'une semaine, recommandations C2–C9 suivies) ;
+  lancement après `gate_check.py G4` sans FAIL
 - Date : 2026-12-02
 - Décideurs : utilisateur (GO G4), agent principal
 
@@ -114,18 +115,49 @@ Voir le tableau du contexte. Toutes les mesures viennent de runs courts : 25 à 
 Aucun débit soutenu sur 11 h et aucune mesure d'apprentissage n'existent pour la pile P3.
 
 ## Décision
-_À compléter après le GO G4 : réponses de l'utilisateur à C1–C9, puis config, budget, critères d'arrêt et de succès._
+GO utilisateur du 2026-12-02 : « Oui, échéance +1 semaine ». C1 b, et les recommandations C2 à C9.
 
-**Préalables après le GO, chacun testé, dans l'ordre :**
+1. **Échéance et budget (C1 b).**
+   - Fin du projet repoussée au **2026-12-11**.
+   - **Budget : 20B pas appris**, soit `--iters 56516` à 353 888 pas appris par itération (mélange mesuré). Ce chiffre
+     fixe les calendriers de LR et d'entropie.
+   - 20B demandent ≈ 24,6 h de boucle à 225,8k/s (estimé, non mesuré en soutenu) : environ 3 sessions T4, dans
+     l'ordre de grandeur d'une semaine de quota (≈ 30 h, R7).
+   - **Arrêt horaire : 2026-12-09 à 20 h** au plus tard, que le budget soit atteint ou non. Il reste ainsi 2 jours pour
+     l'éval, l'export et RLBot.
+2. **Config (C2 a, C4 a, C5 a, C9).**
+   - GCO-S, kickoffs seuls ; no-touch 20 s, épisodes de 120 s.
+   - Mélange 2 048 / 1 024 / 683 arènes.
+   - Valeurs par défaut d'ADR-016 : π 256, jetons 128, V 128, 4 voies, `past_fraction` 0,2, 32 steps, 2 époques,
+     minibatch 65 536, fp16.
+   - `--snapshot-every 50 --refresh-every 10`.
+   - Learner sur cuda:1 en overlap, Kaggle 2 × T4 seulement ; graine 0 ; run `gco_mm_s0`.
+3. **Reprise (C3 a).** L'écart d'ADR-016 D6 est accepté : à chaque reprise, les arènes repartent au kickoff.
+4. **Critères d'arrêt (C6 a)**, alignés sur `configs/long_run.yaml` (ADR-005 D6) :
+   - K2 : entropie < 10 % de ln 90 ⇒ STOP ; alerte à 50 % ;
+   - K3 : EV ≤ 0 pendant 50 itérations ⇒ STOP, armé après 1B ;
+   - K4 : NaN/Inf, ou KL > 0,05 pendant 5 itérations ⇒ restauration du dernier checkpoint sain ;
+   - K5 : plus de 3 restaurations dans la session, ou 2 de suite sans itération saine entre elles ⇒ STOP.
+   - Un STOP n'est pas repris sans décision humaine.
+5. **Critère de succès et éval (C7 a).**
+   - Un instantané de π est gardé tous les ≈ 1B (2 826 itérations).
+   - Ils sont évalués hors ligne sur le laptop entre deux sessions, contre l'aléatoire dans chaque mode (victoires,
+     taux de touche) : c'est le suivi de santé.
+   - **Critère de succès** : l'instantané retenu bat en 1v1, en tête-à-tête, le meilleur instantané de `long_s0`
+     (choisi par tête-à-tête), avec un SPRT +100 Elo accepté (α = β = 0,05, 20 000 épisodes au plus).
+   - Nexto et les autres bots : en P5, hors de ce critère.
+6. **`long_s0` (C8).** Clos : la sortie du jour 3 est réintégrée (`fetch`, `sync`) pour le vivier d'instantanés, et
+   `long_s0` n'est pas prolongé. Tout le quota T4 va à `gco_mm_s0`.
+
+**Préalables, chacun testé, dans l'ordre :**
 1. Kernel de relais `kaggle/train/gpu_kernel.py`, avec `kaggle_long.py` adapté à `train_gpu.py` : build CUDA, pack,
    start, fetch, sync, et `--max-hours` calé avant le timeout.
-2. Option : build CUDA de RocketGPU mis en cache dans le dataset privé (gain ≈ 16 min par session, ≈ 2,4 %, estimé).
-3. Gardes K2, K3 et le STOP sur restaurations consécutives, si C6 a.
-4. Éval v2 multi-modes (contre l'aléatoire par mode, et tête-à-tête v1 ↔ v2 en 1v1), si C7 a.
-5. Setter d'états sur le device, si C2 b.
-6. Smoke T4 ≤ 30 min sur le commit de lancement, avec deux sessions relayées (start → fetch → start), rapport
+2. Option, non retenue pour l'instant : build CUDA de RocketGPU mis en cache dans le dataset privé (gain ≈ 16 min par session, ≈ 2,4 %, estimé).
+3. Gardes K2, K3 et K5 dans `gpu_run`.
+4. Instantanés tous les ≈ 1B ; éval v2 multi-modes (contre l'aléatoire par mode, et tête-à-tête v1 ↔ v2 en 1v1).
+5. Smoke T4 ≤ 30 min sur le commit de lancement, avec deux sessions relayées (start → fetch → start), rapport
    `docs/reports/t4_g4_smoke.md`.
-7. `python scripts/gate_check.py G4` sans FAIL, puis lancement.
+6. `python scripts/gate_check.py G4` sans FAIL, puis lancement.
 
 ## Conséquences
 - Risques ouverts, sans blocage pour G4 :

@@ -28,6 +28,7 @@ from models.attention import AttentionPolicy, AttentionValue
 from training.checkpoint import CheckpointManager, git_commit, hash_config
 from training.gpu_ppo import GpuCollector, GpuLearner
 from training.gpu_selfplay import LaneSelfPlay, mode_specs
+from training.guards import Action, GuardConfig, GuardObservation, GuardState, evaluate
 from training.logging import append_jsonl
 from training.ppo import PPOConfig
 
@@ -68,12 +69,19 @@ class GpuTrainConfig:
     quality_lr: float = 0.01
     snapshot_every: int = 50
     refresh_every: int = 10
-    # Gardes (.claude/rules/training.md)
+    # Gardes (.claude/rules/training.md ; K2–K5 d'ADR-005 D6 via `training.guards`, ADR-017 C6)
     kl_threshold: float = 0.05
     kl_patience: int = 5
-    max_restores: int = 3
+    max_restores: int = 3  # restaurations cumulées sur tout le run (sauvegardées dans le checkpoint)
+    max_consecutive_restores: int = 2
+    entropy_floor_frac: float = 0.10  # K2 : STOP avant le jalon d'armement de K3
+    entropy_alert_frac: float = 0.50  # K2 : alerte journalisée
+    ev_floor: float = 0.0  # K3
+    ev_patience: int = 50  # K3
+    ev_arm_steps: int = 1_000_000_000  # K3 armé (et STOP d'entropie coupé) après 1B pas appris (ADR-017 D4)
     checkpoint_every_s: float = 1200.0  # ≤ 20 min (Kaggle)
     max_hours: float = 0.0  # 0 : pas de limite horaire
+    eval_snapshot_every: int = 0  # instantané de π pour l'éval hors ligne toutes les N itérations (0 : aucun)
 
     def ppo(self) -> PPOConfig:
         return PPOConfig(
@@ -88,8 +96,23 @@ class GpuTrainConfig:
             minibatch_size=self.minibatch_size,
         )
 
+    def guards(self) -> GuardConfig:
+        return GuardConfig(
+            kl_threshold=self.kl_threshold,
+            kl_patience=self.kl_patience,
+            entropy_floor_frac=self.entropy_floor_frac,
+            entropy_alert_frac=self.entropy_alert_frac,
+            ev_floor=self.ev_floor,
+            ev_patience=self.ev_patience,
+            max_restores=self.max_restores,
+            max_consecutive_restores=self.max_consecutive_restores,
+        )
 
-RUNTIME_ONLY = ("max_hours", "checkpoint_every_s")
+
+RUNTIME_ONLY = ("max_hours", "checkpoint_every_s", "eval_snapshot_every")
+KILLED = "KILLED"
+"""Fichier écrit dans le dossier du run par un STOP de garde (K2, K3, K5) : la reprise est refusée tant qu'il existe
+(décision humaine requise, ADR-014 D4 / ADR-017 D4)."""
 """Champs qui changent d'une session à l'autre sans changer l'expérience : exclus du hash de reprise."""
 
 
@@ -151,11 +174,20 @@ def build(cfg: GpuTrainConfig, make_env: Callable[..., Any]) -> tuple[GpuCollect
     return col, learner, sp
 
 
-def _state(cfg: GpuTrainConfig, it: int, steps: int, col: GpuCollector, learner: GpuLearner, sp: LaneSelfPlay) -> Any:
+def _state(
+    cfg: GpuTrainConfig,
+    it: int,
+    steps: int,
+    col: GpuCollector,
+    learner: GpuLearner,
+    sp: LaneSelfPlay,
+    guards: GuardState | None = None,
+) -> Any:
     py_state = random.getstate()
     return {
         "iteration": it,
         "agent_steps": steps,
+        "guards": dataclasses.asdict(guards or GuardState()),
         "train_config": dataclasses.asdict(cfg),
         "train_config_hash": config_hash(cfg),
         "identity": {"reward_config_hash": REWARD_ID, "commit": git_commit(Path(__file__).resolve().parents[2])},
@@ -207,23 +239,28 @@ def train(
     `run_dir/STOP`, ou `stop(itération)` vrai. Un arrêt demandé écrit un checkpoint avant de rendre la main. Rend le
     dernier enregistrement du journal."""
     run_dir.mkdir(parents=True, exist_ok=True)
+    if (run_dir / KILLED).exists():
+        raise TrainingAborted(f"{run_dir / KILLED} : run arrêté par une garde ; reprise refusée sans décision humaine")
     col, learner, sp = build(cfg, make_env)
     mgr = CheckpointManager(ckpt_dir, keep=3)
+    gcfg = cfg.guards()
+    gstate = GuardState()
     it, steps = 0, 0
     if resume and (found := mgr.load_latest(healthy_only=True)) is not None:
         path, state = found
         if state["train_config_hash"] != config_hash(cfg):
             raise ValueError(f"{path.name} : configuration différente (hash) ; reprise refusée")
         it, steps = _restore(state, col, learner, sp)
+        gstate = GuardState(**state.get("guards", {}))  # restaurations cumulées sur tout le run
         log(f"reprise de {path.name} : itération {it}, {steps} pas agents")
     elif not mgr.checkpoints():  # point de restauration sain avant tout apprentissage (gardes des premières minutes)
-        mgr.save(_state(cfg, 0, 0, col, learner, sp))
+        mgr.save(_state(cfg, 0, 0, col, learner, sp, gstate))
+    snap_dir = ckpt_dir / "eval_snapshots"
     (run_dir / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=1), encoding="utf-8")
     log_path = run_dir / "train.jsonl"
     n_learn = int(col.learn_mask.sum())
     t_start = time.monotonic()
     last_ckpt = t_start
-    kl_streak, restores = 0, 0
     pending: dict[str, Any] = {}
     thread: threading.Thread | None = None
     rec: dict[str, Any] = {}
@@ -258,7 +295,7 @@ def train(
             if thread is not None:
                 pending["stats"] = join()
                 col.sync_weights(learner.policy, learner.version)
-            mgr.save(_state(cfg, it, steps, col, learner, sp))
+            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate))
             log(f"{why} : checkpoint itération {it}")
             break
         t0 = time.perf_counter()
@@ -284,23 +321,44 @@ def train(
         rec.update(stats)
         it += 1
 
-        bad = [k for k, v in stats.items() if not math.isfinite(v) and k != "grad_norm"]  # grad_norm inf : pas sauté
-        kl_streak = kl_streak + 1 if stats.get("approx_kl", 0.0) > cfg.kl_threshold else 0
-        if bad or kl_streak >= cfg.kl_patience:
-            reason = f"non fini : {bad}" if bad else f"KL > {cfg.kl_threshold} pendant {kl_streak} itérations"
-            rec["guard"] = reason
+        # Gardes (`training.guards`) sur les stats de la mise à jour qui vient de finir (en overlap : celle du lot
+        # précédent ; aucune à la 1re itération). grad_norm infini = pas sauté par le GradScaler, pas une divergence.
+        action = Action.CONTINUE
+        if stats:
+            obs = GuardObservation(
+                stats={k: v for k, v in stats.items() if k != "grad_norm"},
+                s1_reached=steps >= cfg.ev_arm_steps,
+            )
+            gstate, dec = evaluate(gcfg, gstate, obs)
+            action = dec.action
+            if dec.alerts:
+                rec["alerts"] = list(dec.alerts)
+            if action is not Action.CONTINUE:
+                rec["guard"] = f"{dec.rule} : {dec.reason}"
+        if action is Action.STOP:
+            append_jsonl(log_path, rec)
+            if thread is not None:
+                join()
+            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=False)
+            (run_dir / KILLED).write_text(json.dumps({"iteration": it, "guard": rec["guard"]}), encoding="utf-8")
+            raise TrainingAborted(f"garde : {rec['guard']} ; STOP (fichier {KILLED})")
+        if action is Action.RESTORE:
             append_jsonl(log_path, rec)
             if thread is not None:
                 join()
             found = mgr.load_latest(healthy_only=True)
-            restores += 1
-            if found is None or restores > cfg.max_restores:
-                raise TrainingAborted(f"garde : {reason} ; aucune restauration possible ({restores})")
-            it, steps = _restore(found[1], col, learner, sp)
-            kl_streak = 0
-            log(f"garde : {reason} ; restauration de {found[0].name}")
+            if found is None:
+                raise TrainingAborted(f"garde : {rec['guard']} ; aucun checkpoint sain")
+            it, steps = _restore(found[1], col, learner, sp)  # gstate garde les compteurs de restauration
+            log(f"garde : {rec['guard']} ; restauration de {found[0].name}")
             continue
         append_jsonl(log_path, rec, fsync=False)
+        if cfg.eval_snapshot_every and it % cfg.eval_snapshot_every == 0:
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            tmp = snap_dir / f"pi_it{it:08d}.pt.tmp"
+            meta = {"iteration": it, "agent_steps": steps, "policy_version": col.policy_version}
+            torch.save({"policy": col.policy.state_dict(), "train_config": dataclasses.asdict(cfg), **meta}, tmp)
+            tmp.replace(snap_dir / f"pi_it{it:08d}.pt")
         if time.monotonic() - last_ckpt >= cfg.checkpoint_every_s or it == cfg.total_iterations:
             stats_late: dict[str, float] = {}
             pending_stats: dict[str, float] | None = None
@@ -309,7 +367,8 @@ def train(
                 col.sync_weights(learner.policy, learner.version)
                 pending_stats = stats_late
             # Sain si la dernière mise à jour (vue ici en overlap, par la garde sinon) et les poids sont finis.
-            mgr.save(_state(cfg, it, steps, col, learner, sp), healthy=_healthy(stats_late, learner))
+            healthy = _healthy(stats_late, learner) and gstate.kl_streak == 0
+            mgr.save(_state(cfg, it, steps, col, learner, sp, gstate), healthy=healthy)
             last_ckpt = time.monotonic()
             if pending_stats is not None:
                 pending["stats"] = pending_stats

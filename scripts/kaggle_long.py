@@ -1,4 +1,7 @@
-"""Relais jour/nuit du run long de démo (ADR-014 D6) : la nuit sur le laptop, le jour sur Kaggle T4, un seul run.
+"""Relais Kaggle d'un run par checkpoint. Deux profils (`--run`, avant la sous-commande) :
+- `long_s0` (défaut, ADR-014 D6) : run long de démo, la nuit sur le laptop, le jour sur Kaggle T4 (`long_kernel.py`) ;
+- `gco_mm_s0` (ADR-017) : run multi-modes « tout GPU », Kaggle 2 × T4 seulement (`gpu_kernel.py`) ; le 1er pack est
+  « neuf » (`pack --fresh` : aucun fichier, itération 0).
 
 Sous-commandes (à blanc par défaut : rien n'est envoyé ni écrit dans runs/ ou checkpoints/ sans `--push` / `--apply`) :
   pack    run en pause → build/kaggle/long/data/ : bundle.tar (journaux du run, dernier checkpoint sain, instantanés
@@ -28,7 +31,7 @@ import tarfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -51,6 +54,48 @@ MIN_SESSION_S = 3600  # session de jour raccourcie (quota restant) : au moins se
 MACHINE = kr.ACCELERATORS["t4"].machine_shape
 
 
+class Profile(NamedTuple):
+    run: str
+    dataset_slug: str
+    template: Path
+    build: Path
+    kernel: str
+    smoke_kernel: str
+    local_sessions: bool  # run_4a écrit events.jsonl / segments.jsonl ; gpu_run : Kaggle seul (ADR-017 C5)
+    train_args: tuple[str, ...] | None = None  # profil GPU : arguments de scripts/train_gpu.py (fixent le hash)
+
+
+# ADR-017 D1–D2 : 20B pas appris = 56 516 itérations de 353 888 ; instantané d'éval tous les ≈ 1B (2 826 itérations).
+GCO_MM_TRAIN_ARGS = (
+    "--name", "gco_mm_s0", "--iters", "56516", "--arenas", "1:2048,2:1024,3:683", "--learner-device", "cuda:1",
+    "--overlap", "--snapshot-every", "50", "--refresh-every", "10", "--eval-snapshot-every", "2826", "--seed", "0",
+)  # fmt: skip
+PROFILES = {
+    "long_s0": Profile(
+        RUN, DATASET_SLUG, TEMPLATE, BUILD, "rlgco-long-s0-t4", "rlgco-long-smoke-t4", local_sessions=True
+    ),
+    "gco_mm_s0": Profile(
+        "gco_mm_s0",
+        "rlgco-gco-mm-s0",
+        ROOT / "kaggle" / "train" / "gpu_kernel.py",
+        ROOT / "build" / "kaggle" / "gco_mm_s0",
+        "rlgco-gco-mm-s0-t4",
+        "rlgco-gco-mm-smoke-t4",
+        local_sessions=False,
+        train_args=GCO_MM_TRAIN_ARGS,
+    ),
+}
+PROFILE = PROFILES["long_s0"]
+
+
+def select_profile(name: str) -> Profile:
+    """Rebranche les constantes du module (RUN, DATASET_SLUG, TEMPLATE, BUILD) sur le profil `name` (CLI)."""
+    global PROFILE, RUN, DATASET_SLUG, TEMPLATE, BUILD
+    PROFILE = PROFILES[name]
+    RUN, DATASET_SLUG, TEMPLATE, BUILD = PROFILE.run, PROFILE.dataset_slug, PROFILE.template, PROFILE.build
+    return PROFILE
+
+
 class LongRelayError(RuntimeError):
     """Refus explicite ; rien n'a été écrit dans runs/ ni checkpoints/."""
 
@@ -58,7 +103,8 @@ class LongRelayError(RuntimeError):
 # ------------------------------------------------------------------------------------------------- état local
 
 
-def run_dirs(runs_root: Path, ck_root: Path, run: str = RUN) -> tuple[Path, Path]:
+def run_dirs(runs_root: Path, ck_root: Path, run: str | None = None) -> tuple[Path, Path]:
+    run = RUN if run is None else run  # lu à l'appel : le profil choisi par `select_profile` fait foi
     return runs_root / run, ck_root / run
 
 
@@ -73,7 +119,10 @@ def fingerprint(*dirs: Path) -> dict[str, list[Any]]:
 
 
 def session_running(runs_dir: Path) -> bool:
-    """Vrai si une session a démarré sans segment de fin (processus en cours ou tué sans trace)."""
+    """Vrai si une session a démarré sans segment de fin (processus en cours ou tué sans trace). Profil sans session
+    locale (gpu_run, Kaggle seul) : toujours faux, l'état local ne bouge qu'au `sync`."""
+    if not PROFILE.local_sessions:
+        return False
     ev, seg = runs_dir / "events.jsonl", runs_dir / "segments.jsonl"
     starts = sum(1 for line in _lines(ev) if json.loads(line).get("event") == "start")
     return starts > len(_lines(seg))
@@ -96,11 +145,21 @@ def latest_healthy(ck_dir: Path) -> tuple[Path, int]:
 
 
 def pack(
-    runs_root: Path, ck_root: Path, out: Path, user: str, commit: str, now: float, assume_stopped: bool = False
+    runs_root: Path,
+    ck_root: Path,
+    out: Path,
+    user: str,
+    commit: str,
+    now: float,
+    assume_stopped: bool = False,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """`assume_stopped` : l'utilisateur atteste qu'aucune session ne tourne (dernière session tuée sans segment de fin,
-    par exemple au timeout d'un kernel)."""
+    par exemple au timeout d'un kernel). `fresh` : 1re session d'un run qui n'existe pas encore localement (archive
+    vide, itération 0) ; refusé si le run existe."""
     runs_dir, ck_dir = run_dirs(runs_root, ck_root)
+    if fresh:
+        return _pack_fresh(runs_dir, ck_dir, out, user, commit, now)
     if not runs_dir.is_dir() or not ck_dir.is_dir():
         raise LongRelayError(f"run {RUN} introuvable ({runs_dir}, {ck_dir})")
     if session_running(runs_dir) and not assume_stopped:
@@ -135,6 +194,32 @@ def pack(
     return {**manifest, "local_fingerprint": fingerprint(runs_dir, ck_dir)}
 
 
+def _pack_fresh(runs_dir: Path, ck_dir: Path, out: Path, user: str, commit: str, now: float) -> dict[str, Any]:
+    if runs_dir.exists() or ck_dir.exists():
+        raise LongRelayError(f"run {RUN} déjà présent localement ({runs_dir}, {ck_dir}) : pack neuf refusé")
+    kr.fresh_dir(out)
+    tar = out / BUNDLE_TAR
+    with tarfile.open(tar, "w"):
+        pass
+    manifest = {
+        "schema": 1,
+        "run": RUN,
+        "iteration": 0,
+        "checkpoint": None,
+        "fresh": True,
+        "sha256": kr.sha256_file(tar),
+        "size": tar.stat().st_size,
+        "files": {},
+        "commit": commit,
+        "created_at": kr.iso(now),
+    }
+    kr.write_json(out / BUNDLE_MANIFEST, manifest)
+    kr.write_json(
+        out / kr.DATASET_META, {"id": f"{user}/{DATASET_SLUG}", "title": DATASET_SLUG, "licenses": [{"name": "other"}]}
+    )
+    return {**manifest, "local_fingerprint": {}}
+
+
 def tar_file_hashes(tar: Path) -> dict[str, str]:
     """{chemin dans l'archive : sha256} des fichiers réguliers : le kernel vérifie chaque fichier quand Kaggle a
     décompressé l'archive à l'import (dossier `bundle/` au lieu de `bundle.tar`)."""
@@ -164,7 +249,7 @@ def render_kernel(config: dict[str, Any]) -> str:
 
 
 def kernel_slug(smoke: bool) -> str:
-    return "rlgco-long-smoke-t4" if smoke else "rlgco-long-s0-t4"
+    return PROFILE.smoke_kernel if smoke else PROFILE.kernel
 
 
 def kernel_metadata(user: str, smoke: bool) -> dict[str, Any]:
@@ -172,7 +257,7 @@ def kernel_metadata(user: str, smoke: bool) -> dict[str, Any]:
     return {
         "id": f"{user}/{slug}",
         "title": slug,
-        "code_file": "long_kernel.py",
+        "code_file": TEMPLATE.name,
         "language": "python",
         "kernel_type": "script",
         "is_private": "true",
@@ -217,12 +302,13 @@ def kernel_config(
         "margin_s": SMOKE_MARGIN_S if short else MARGIN_S,
         "bundle_sha256": bundle_sha256,
         "max_iterations": max_iterations,
+        "train_args": None if PROFILE.train_args is None else list(PROFILE.train_args),
     }
 
 
 def build_kernel(dest: Path, config: dict[str, Any], meta: dict[str, Any]) -> Path:
     kr.fresh_dir(dest)
-    (dest / "long_kernel.py").write_text(render_kernel(config), encoding="utf-8")
+    (dest / TEMPLATE.name).write_text(render_kernel(config), encoding="utf-8")
     kr.write_json(dest / kr.KERNEL_META, meta)
     return dest
 
@@ -298,7 +384,8 @@ def sync(
     backup = BUILD / "backup" / f"{stamp}-{RUN}-runs.tar"
     backup.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(backup, "w") as tf:
-        tf.add(runs_dir, arcname=f"runs/{RUN}")
+        if runs_dir.exists():  # 1re sync d'un run parti d'un pack neuf : rien à sauvegarder
+            tf.add(runs_dir, arcname=f"runs/{RUN}")
     for src, dst in copies:
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(dst.name + ".sync-tmp")
@@ -330,6 +417,7 @@ def pushed_commit() -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--run", choices=sorted(PROFILES), default="long_s0", help="profil du relais (défaut long_s0)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("pack", "start", "status", "fetch", "sync"):
         p = sub.add_parser(name)
@@ -347,10 +435,12 @@ def main(argv: list[str] | None = None) -> int:
         if name == "pack":
             p.add_argument("--create", action="store_true", help="1re publication : crée le dataset (privé)")
             p.add_argument("--assume-stopped", action="store_true", help="aucune session ne tourne (dernière tuée)")
+            p.add_argument("--fresh", action="store_true", help="1re session d'un run absent localement (profil GPU)")
         if name == "sync":
             p.add_argument("--from", dest="src", type=Path, required=True, help="dossier écrit par `fetch`")
             p.add_argument("--apply", action="store_true", help="écrit dans runs/ et checkpoints/")
     args = ap.parse_args(argv)
+    select_profile(args.run)
     runs_root, ck_root = ROOT / "runs", ROOT / "checkpoints"
     stamp = time.strftime("%Y%m%dT%H%M%S")
     last_pack = BUILD / "last_pack.json"
@@ -358,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "sync":
             record = kr.read_json(last_pack)
             if record is None:
-                raise LongRelayError("aucun pack en attente (build/kaggle/long/last_pack.json)")
+                raise LongRelayError(f"aucun pack en attente ({last_pack})")
             sync(args.src, runs_root, ck_root, record, apply=args.apply, stamp=stamp)
             if args.apply:
                 last_pack.replace(BUILD / f"pack-{stamp}-synced.json")  # un pack ne se réintègre qu'une fois
@@ -366,11 +456,10 @@ def main(argv: list[str] | None = None) -> int:
         cli = kr.KaggleCli(kr.subprocess_executor if getattr(args, "push", True) else None, exe=kr.kaggle_exe())
         if args.cmd == "pack":
             if last_pack.exists():
-                raise LongRelayError("un pack attend déjà sa sync (build/kaggle/long/last_pack.json)")
+                raise LongRelayError(f"un pack attend déjà sa sync ({last_pack})")
             data = BUILD / "data"
-            record = pack(
-                runs_root, ck_root, data, args.user, git("rev-parse", "HEAD"), time.time(), args.assume_stopped
-            )
+            commit = git("rev-parse", "HEAD")
+            record = pack(runs_root, ck_root, data, args.user, commit, time.time(), args.assume_stopped, args.fresh)
             mo, sha = record["size"] / 1e6, record["sha256"][:12]
             print(f"bundle : itération {record['iteration']}, {mo:.0f} Mo, sha {sha}")
             if args.create:

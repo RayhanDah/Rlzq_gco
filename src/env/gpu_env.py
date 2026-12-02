@@ -164,6 +164,8 @@ class GpuEnv:
         """Dernier step : +1 si le bleu a marqué, -1 si l'orange a marqué, 0 sinon (bilan du self-play)."""
         self.last_no_touch = torch.zeros(n_envs, dtype=torch.bool, device=dev)
         """Dernier step : troncature no-touch (diagnostic)."""
+        self.last_touch = torch.zeros((n_envs, self.n_cars), dtype=torch.bool, device=dev)
+        """Dernier step : (E, C) vrai si la voiture a touché la balle pendant le step (avant reset ; éval)."""
         self._fields = {
             "car": views.field_arrays(self.sim, "car_states"),
             "ball": views.field_arrays(self.sim, "ball_states"),
@@ -291,7 +293,8 @@ class GpuEnv:
         reward = (r_env[:, None] * self._sign_blue[None, :]).reshape(-1)
         self.last_goal = blue_goal.long() - orange_goal.long()
         hits = self._read_hit_ticks()
-        touched = ((hits != self._hit_ticks) & (hits >= 0)).any(1)
+        self.last_touch = (hits != self._hit_ticks) & (hits >= 0)
+        touched = self.last_touch.any(1)
         self.ticks_since_touch = torch.where(touched, 0, self.ticks_since_touch + self.tick_skip)
         timeout = self.ep_ticks >= self.max_ticks
         if self.no_touch_ticks is not None:

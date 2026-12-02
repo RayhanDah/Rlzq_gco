@@ -10,6 +10,7 @@ sain si la configuration est identique (hash).
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 import time
 from pathlib import Path
@@ -52,6 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--refresh-every", type=int, default=10)
     p.add_argument("--checkpoint-every-s", type=float, default=1200.0)
     p.add_argument("--max-hours", type=float, default=0.0)
+    p.add_argument("--stop-at", type=int, default=0, help="arrêt propre (checkpoint) à cette itération (essai)")
+    p.add_argument("--eval-snapshot-every", type=int, default=0)  # ADR-017 : instantané de π toutes les N it.
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--run-root", type=Path, default=ROOT / "runs")
     p.add_argument("--ckpt-root", type=Path, default=ROOT / "checkpoints")
@@ -76,10 +79,21 @@ def main(argv: list[str] | None = None) -> int:
         refresh_every=a.refresh_every,
         checkpoint_every_s=a.checkpoint_every_s,
         max_hours=a.max_hours,
+        eval_snapshot_every=a.eval_snapshot_every,
         seed=a.seed,
     )
     t0 = time.time()
-    rec = train(cfg, GpuEnv, a.run_root / a.name, a.ckpt_root / a.name, log=lambda m: print(m, flush=True))
+    interrupted = {"flag": False}
+
+    def on_sigint(signum: int, frame: object) -> None:  # le kernel Kaggle arrête par SIGINT : checkpoint propre
+        interrupted["flag"] = True
+
+    signal.signal(signal.SIGINT, on_sigint)
+
+    def stop(it: int) -> bool:
+        return interrupted["flag"] or (a.stop_at > 0 and it >= a.stop_at)
+
+    rec = train(cfg, GpuEnv, a.run_root / a.name, a.ckpt_root / a.name, log=lambda m: print(m, flush=True), stop=stop)
     print(f"fin : {rec.get('iteration', -1) + 1} itérations, {rec.get('agent_steps', 0)} pas appris, "
           f"{time.time() - t0:.0f} s", flush=True)  # fmt: skip
     return 0
