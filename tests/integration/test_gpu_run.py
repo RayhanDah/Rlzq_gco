@@ -282,3 +282,27 @@ def test_final_eval_snapshot_is_written_off_cadence(sim_ok: None, tmp_path: Path
     train(cfg, GpuEnv, tmp_path / "run", tmp_path / "ck", log=lambda m: None)
     snaps = sorted(p.name for p in (tmp_path / "ck" / "eval_snapshots").iterdir())
     assert snaps == ["pi_it00000002.pt", "pi_it00000004.pt", "pi_it00000005.pt"]
+
+
+def test_stop_right_after_a_periodic_checkpoint_sees_the_joined_stats(
+    sim_ok: None, tmp_path: Path, monkeypatch
+) -> None:
+    # Régression M6 (re-revue) : le checkpoint périodique a déjà joint la mise à jour NaN (stats mises en attente) ;
+    # l'arrêt qui suit ne doit pas écrire un checkpoint « sain » à la même itération.
+    from training import gpu_ppo
+
+    real = gpu_ppo.GpuLearner.update
+    calls = {"n": 0}
+
+    def flaky(self, batch):
+        calls["n"] += 1
+        out = real(self, batch)
+        if calls["n"] == 3:
+            out["policy_loss"] = float("nan")
+        return out
+
+    monkeypatch.setattr(gpu_ppo.GpuLearner, "update", flaky)
+    cfg = dataclasses.replace(_cfg(10), overlap=True, checkpoint_every_s=0.0)
+    train(cfg, GpuEnv, tmp_path / "run", tmp_path / "ck", log=lambda m: None, stop=lambda it: it >= 3)
+    healthy = CheckpointManager(tmp_path / "ck").load_latest(healthy_only=True)
+    assert healthy is not None and healthy[1]["iteration"] < 3

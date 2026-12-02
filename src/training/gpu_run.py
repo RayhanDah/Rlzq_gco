@@ -298,7 +298,7 @@ def train(
         elif stop is not None and stop(it):
             why = "arrêt demandé"
         if why is not None:
-            stats_stop: dict[str, float] = {}
+            stats_stop: dict[str, float] = dict(pending.get("stats", {}))  # déjà jointe par un checkpoint (M6)
             if thread is not None:
                 stats_stop = join()  # mise à jour en vol : jamais vue par la garde (revue B1)
                 col.sync_weights(learner.policy, learner.version)
