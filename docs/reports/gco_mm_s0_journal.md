@@ -56,4 +56,4 @@ Sorties : `runs/gco_mm_s0_tournament/`. Elo de Bradley-Terry sur les parties dé
   (− 117, − 70, − 62).
 - Ce n'est pas encore le critère de succès d'ADR-017 : l'étalon doit être le *meilleur* instantané de `long_s0` (pas
   encore choisi, ici le dernier) et le test un SPRT +100 Elo pré-enregistré, sur l'instantané final.
-- Nuls : 82 à 92 % entre instantanés d'au moins 2B.
+- Nuls : 81 à 92 % entre instantanés d'au moins 2B.
