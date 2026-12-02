@@ -1,4 +1,4 @@
-"""Vérification mécanique des gates (G1, G2, G3). Stdlib uniquement.
+"""Vérification mécanique des gates (G1, G2, G3, G4). Stdlib uniquement.
 
 Usage : python scripts/gate_check.py G2
 Sortie : une ligne par critère (PASS / FAIL / MANUAL) puis un verdict global.
@@ -74,6 +74,8 @@ def manual(label: str) -> Callable[[], tuple[str, str]]:
     return lambda: ("MANUAL", label)
 
 
+ADR17 = "docs/adr/017-run-long-multimodes.md"
+
 GATES: dict[str, list[Check]] = {
     "G1": [
         ("inventaire (local, non versionné)", exists("docs/private/00_inventory.md")),
@@ -122,6 +124,23 @@ GATES: dict[str, list[Check]] = {
         ("config du run long", exists("configs/long_run.yaml")),
         ("kill criteria dans la config", contains("configs/long_run.yaml", r"kill", "section kill")),
         ("GO humain", manual("l'utilisateur valide config, critères de succès et d'arrêt")),
+    ],
+    # G4 (ADR-015 P4, ADR-017) : run long multi-modes « tout GPU » sur Kaggle T4.
+    "G4": [
+        ("tests unitaires", venv_cmd(["-m", "pytest", "-x", "-q", "tests/unit"], "pytest tests/unit")),
+        (
+            "boucle P3 confirmée sur T4",
+            contains(
+                "docs/adr/016-p3-obs-multimodes-attention-selfplay-gpu.md", r"\*\*Confirmé\*\*", "confirmation T4 (D8)"
+            ),
+        ),
+        ("rapport de la boucle sur T4", exists("docs/reports/t4_p3_loop.md")),
+        ("budget chiffré", section(ADR17, "Décision", r"[Bb]udget[^\n]*\d", "budget chiffré")),
+        ("critères d'arrêt", section(ADR17, "Décision", r"[Cc]ritères d'arrêt", "critères d'arrêt")),
+        ("critère de succès", section(ADR17, "Décision", r"[Cc]ritère de succès", "critère de succès")),
+        ("kernel de relais GPU", exists("kaggle/train/gpu_kernel.py")),
+        ("smoke T4 du relais", exists("docs/reports/t4_g4_smoke.md")),
+        ("GO humain", manual("l'utilisateur tranche C1–C9 d'ADR-017 et valide le lancement")),
     ],
 }
 
