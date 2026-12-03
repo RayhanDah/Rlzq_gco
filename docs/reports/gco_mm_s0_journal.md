@@ -152,3 +152,29 @@ L'Elo décisif vaut 400·log10(p / (1 − p)) ; l'IC est celui de Wilson à 95 %
 | Crash | it. 45 576, pendant la collecte : `Assertion probability tensor contains either inf, nan or element < 0` (CUDA) |
 
 Diagnostic et suite : ADR-018, section Conséquences. Retour au GCO-S à partir de l'it. 45 513 (`--generic-until-it`).
+
+## Session 4 — 2026-12-03 (retour au GCO-S)
+| Élément | Valeur |
+|---|---|
+| Kernel | `rlgco-gco-mm-s0-t4` v8, 2 × T4, commit d3ec82a, `--session-hours 3.8` (délai du kernel 3 h 58) |
+| Lancement | démarré ≈ 18 h 02 UTC, pack it. 45 513 (sha 6977fc58), `--generic-until-it 45513` : GCO-S |
+| Durée | 10 996 s : build CUDA 927 s, smoke préalable 120 s (vert), entraînement 9 917 s, statut `paused` (arrêt horaire) |
+| Itérations | 45 513 → 51 281 (5 767 it., 2,04B pas appris) ; cumul **18,15B** (90,7 % du budget) |
+| Débit | médiane 207,8k pas appris/s (p10 200,4k, p90 211,8k), stable du début à la fin |
+| Santé | 0 KL > 0,05 ; 26 `grad_norm` infinis et 1 NaN (it. 50 293), mises à jour fp16 sautées ; aucune garde ni restauration |
+| Démarrages | p_kick = 1 sur toute la session, 0 départ générique : la fin de fenêtre ADR-018 a pris effet |
+
+Mesures sur `runs/gco_mm_s0/train.jsonl` (laptop, 2026-12-03). Le journal garde les 63 lignes de la session 3 au-delà
+de l'it. 45 513, avant la ligne de reprise : l'analyse de la session 4 part de cette ligne.
+
+| Fenêtre (it.) | Épisodes / it. | Finis par but | Sans touche (cumul) | Entropie | Var. expliquée | Victoires self-play |
+|---|---|---|---|---|---|---|
+| 43 414–44 414 (S2, GCO-S) | 226,1 | 89,8 % | 337 | 2,97 | 0,880 | 52,8 % |
+| 44 414–45 513 (S3, génériques) | 251,6 | 90,8 % | 527 | 2,92 | 0,881 | 52,7 % |
+| 45 513–46 513 (S4) | 229,2 | 89,8 % | 407 | 2,84 | 0,877 | 51,7 % |
+| 48 000–49 000 (S4) | 228,1 | 89,6 % | 311 | 2,77 | 0,876 | 52,6 % |
+| 50 281–51 281 (S4) | 233,7 | 89,9 % | 317 | 2,66 | 0,876 | 52,5 % |
+
+- Retour au régime de la session 2 : même nombre d'épisodes par itération et même part de buts.
+- L'entropie baisse régulièrement (2,84 → 2,66), au rythme du calendrier d'`ent_coef` (0,0036 → 0,0027).
+- Reste 5 235 it. (1,85B) : ≈ 2,5 h d'entraînement au débit mesuré, plus ≈ 18 min de build et de smoke (estimé).
