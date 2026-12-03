@@ -53,6 +53,8 @@ def test_train_args_fix_the_adr017_budget(kl: ModuleType) -> None:
     assert get("--iters") == "56516" and 56516 * 353_888 >= 20e9 > 56515 * 353_888
     assert get("--arenas") == "1:2048,2:1024,3:683" and get("--learner-device") == "cuda:1" and "--overlap" in args
     assert get("--eval-snapshot-every") == "2826" and get("--name") == "gco_mm_s0"
+    # ADR-018 : états génériques à partir du pack de fin de session 2 (it. 44 414), calendrier de la spec §2.3.
+    assert get("--generic-from-it") == "44414" and get("--p-kick-start") == "0.2" and get("--p-kick-end") == "0.8"
 
 
 def test_fresh_pack_is_empty_and_refused_when_run_exists(kl: ModuleType, tmp_path: Path) -> None:

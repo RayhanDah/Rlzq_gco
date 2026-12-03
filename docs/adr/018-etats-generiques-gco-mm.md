@@ -70,6 +70,13 @@ branchement dans l'env tout GPU (`src/env/gpu_env.py`), où RocketGPU 1.4.1 n'of
   - M1 (copies complètes à chaque reset) est l'objet du smoke T4 ;
   - M3 reste accepté : une restauration de garde vers un checkpoint antérieur à l'amendement garde l'état avancé du
     sampler. Le résultat reste correct, mais pas reproductible bit à bit dans ce cas.
+- **Smoke T4 mesuré** (kernel v5 de la session 2, commit 048468d, 2 × T4, 2026-12-02,
+  `docs/reports/gco_mm_s0_journal.md`) : 219,2k → 171,9k pas appris/s à p_kick = 0,2, soit **− 21,6 %**. Le critère
+  des 15 % ci-dessous est donc franchi. **Décision de l'utilisateur (2026-12-03) : appliquer quand même.** Motif : il
+  reste 4,3B pas (12 102 it.). Cela fait environ 5,8 h en GCO-S et environ 7,5 h avec ce surcoût (estimé). Les deux
+  tiennent dans une session de 12 h : le surcoût ne compromet pas le budget. `--generic-from-it 44414` est ajouté aux
+  arguments du relais. La reprise du vrai checkpoint it. 44 414 est vérifiée acceptée en local
+  (`_resume_allowed` = True, p_kick 0,2 → 0,8).
 - Critères de révision :
   - le smoke T4 montre un surcoût de débit > 15 % : on réduit les transferts complets avant la session 3, ou on
     reporte ;

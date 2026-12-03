@@ -57,3 +57,40 @@ Sorties : `runs/gco_mm_s0_tournament/`. Elo de Bradley-Terry sur les parties dé
 - Ce n'est pas encore le critère de succès d'ADR-017 : l'étalon doit être le *meilleur* instantané de `long_s0` (pas
   encore choisi, ici le dernier) et le test un SPRT +100 Elo pré-enregistré, sur l'instantané final.
 - Nuls : 81 à 92 % entre instantanés d'au moins 2B.
+
+## Session 2 — 2026-12-02 / 03
+| Élément | Valeur |
+|---|---|
+| Kernel | `rlgco-gco-mm-s0-t4` v5, Kaggle `NvidiaTeslaT4` (4 vCPU, 2 × T4), commit 048468d ; v4 (13 h 39 UTC) resté en file ≈ 2 h sans T4 libre, annulé |
+| Lancement | `kaggle_long.py --run gco_mm_s0 start --push`, 2026-12-02 ≈ 15 h 40 UTC, démarré 17 h 55 UTC, pack it. 22 127 |
+| Durée | 39 915 s au total : build CUDA 995 s, smoke préalable 123 s, entraînement 38 774 s ; arrêt par `--max-hours`, code 0 |
+| Itérations | 22 127 → 44 414 (15 717 581 632 pas appris au total, 79 % des 20B) |
+| Débit | médiane 205,1k pas appris/s (p10 198,1k, p90 208,6k), stable (204,5k–206,1k par tranche de 1 000 it.) |
+| Gardes | aucun STOP ni restauration ; KL > 0,05 sur 3 it. (max 0,0515) ; entropie min 2,87 ; 100 `grad_norm` infinis (fp16) |
+| Relais | `fetch`, `sync --apply` (22 127 → 44 414, 13 fichiers), `pack --push` (it. 44 414, sha 588e0ee5) |
+
+**Changement de régime** (médianes par tranche de 1 000 it., `runs/gco_mm_s0/train.jsonl`, self-play) :
+
+| Pas appris | Buts / it. | Troncatures no-touch / it. | Nuls self-play | Entropie |
+|---|---|---|---|---|
+| 7,8B | 54 | 175 | 76 % | 4,09 |
+| 8,9B | 77 | 41 | 36 % | 3,83 |
+| 10,0B | 116 | 6 | 5 % | 3,56 |
+| 11,0B | 157 | 1 | 0 % | 3,36 |
+| 15,6B | 203 | 0 | 0 % | 2,93 |
+
+Entre 7,8B et 10,3B, les épisodes cessent de finir par 20 s sans touche : la part d'épisodes finis par un but passe de
+25,5 % (2 000 premières it. de la session) à 89,7 % (2 000 dernières). L'entropie baisse de 4,09 à 2,93.
+
+### Smoke préalable : coût des états génériques (ADR-018)
+`smoke_runs/smoke/train.jsonl` du même kernel (commit 048468d, 2 × T4, mélange 2 048 / 1 024 / 683, politique neuve) :
+it. 5–29 en GCO-S, it. 32–59 avec p_kick = 0,2.
+
+| | Pas appris/s (médiane) | Collecte (s/it.) | Départs génériques / it. |
+|---|---|---|---|
+| GCO-S | 219,2k | 1,614 | 0 |
+| p_kick = 0,2 | 171,9k | 2,058 | 173,5 |
+
+Surcoût **− 21,6 %** : au-delà du critère de révision d'ADR-018 (15 %). Politique neuve : les épisodes y finissent
+surtout par le no-touch ; le nombre de départs par it. est proche de celui du run réel (≈ 210 épisodes / it.), mais le
+coût réel avec p_kick 0,2 → 0,8 n'est pas mesuré. Aucune valeur non finie.
