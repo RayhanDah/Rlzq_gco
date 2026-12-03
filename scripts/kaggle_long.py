@@ -72,6 +72,10 @@ GCO_MM_TRAIN_ARGS = (
     # ADR-018 (choix de l'utilisateur, 2026-12-03) : GCO-std pendant la session 3 (it. 44 414 à 45 513), puis retour au
     # GCO-S après le crash NaN de cette session (choix de l'utilisateur) ; la fenêtre reste dans le hash du run.
     "--generic-from-it", "44414", "--generic-until-it", "45513", "--p-kick-start", "0.2", "--p-kick-end", "0.8",
+    # ADR-019 (choix de l'utilisateur, 2026-12-03) : prolongation à 100B (282 576 it.) depuis le pack de fin de
+    # session 4 ; LR remonté à 8e-5 (valeur du calendrier vers 16B), entropie continue, puis décroissance linéaire.
+    "--extend-from-it", "51281", "--extend-to-it", "282576", "--extend-lr-start", "8e-05",
+    "--extend-ent-start", "0.002741",
 )  # fmt: skip
 PROFILES = {
     "long_s0": Profile(

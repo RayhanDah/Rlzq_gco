@@ -89,6 +89,17 @@ class GpuTrainConfig:
     generic_until_it: int = 0
     p_kick_start: float = 0.2
     p_kick_end: float = 0.8
+    # Prolongation (ADR-019) : le run continue jusqu'à `extend_to_it` ; à partir de `extend_from_it` (0 : aucune),
+    # LR et entropie repartent de `extend_lr_start` / `extend_ent_start` vers leurs valeurs finales (`PPOConfig`).
+    extend_from_it: int = 0
+    extend_to_it: int = 0
+    extend_lr_start: float = 0.0
+    extend_ent_start: float = 0.0
+
+    @property
+    def last_iteration(self) -> int:
+        """Nombre total d'itérations du run, prolongation comprise."""
+        return self.extend_to_it if self.extend_from_it else self.total_iterations
 
     def p_kick(self, it: int) -> float:
         """Proportion de kickoffs parmi les départs d'épisode à l'itération `it`."""
@@ -109,6 +120,10 @@ class GpuTrainConfig:
             ent_coef_end=self.ent_coef_end,
             epochs=self.epochs,
             minibatch_size=self.minibatch_size,
+            extend_from=self.extend_from_it,
+            extend_to=self.extend_to_it,
+            extend_lr_start=self.extend_lr_start,
+            extend_ent_start=self.extend_ent_start,
         )
 
     def guards(self) -> GuardConfig:
@@ -128,6 +143,8 @@ RUNTIME_ONLY = ("max_hours", "checkpoint_every_s", "eval_snapshot_every")
 GENERIC_FIELDS = ("generic_from_it", "generic_until_it", "p_kick_start", "p_kick_end")
 """Champs d'ADR-018 : hors du hash tant que `generic_from_it` = 0, pour que les runs GCO-S d'avant gardent leur hash ;
 `generic_until_it` aussi tant qu'il vaut 0, pour que les checkpoints d'un amendement sans fin gardent le leur."""
+EXTEND_FIELDS = ("extend_from_it", "extend_to_it", "extend_lr_start", "extend_ent_start")
+"""Champs d'ADR-019 : hors du hash tant que `extend_from_it` = 0, pour que les checkpoints d'avant gardent leur hash."""
 KILLED = "KILLED"
 """Fichier écrit dans le dossier du run par un STOP de garde (K2, K3, K5) : la reprise est refusée tant qu'il existe
 (décision humaine requise, ADR-014 D4 / ADR-017 D4)."""
@@ -141,6 +158,9 @@ def config_hash(cfg: GpuTrainConfig) -> str:
             data.pop(k)
     elif cfg.generic_until_it == 0:
         data.pop("generic_until_it")
+    if cfg.extend_from_it == 0:
+        for k in EXTEND_FIELDS:
+            data.pop(k)
     return hash_config(data)
 
 
@@ -149,6 +169,8 @@ def _resume_allowed(cfg: GpuTrainConfig, saved_hash: str, it: int) -> bool:
     d'un run GCO-S, et les états génériques commencent au plus tôt à l'itération du checkpoint : le passé est
     inchangé)."""
     if saved_hash == config_hash(cfg):
+        return True
+    if _starts_extension(cfg, saved_hash, it):
         return True
     if _ends_generic_window(cfg, saved_hash, it):
         return True
@@ -161,6 +183,16 @@ def _ends_generic_window(cfg: GpuTrainConfig, saved_hash: str, it: int) -> bool:
     itération (le passé est inchangé)."""
     u = cfg.generic_until_it
     return u >= it > 0 and u > 0 and saved_hash == config_hash(dataclasses.replace(cfg, generic_until_it=0))
+
+
+def _unextended(cfg: GpuTrainConfig) -> GpuTrainConfig:
+    return dataclasses.replace(cfg, extend_from_it=0, extend_to_it=0, extend_lr_start=0.0, extend_ent_start=0.0)
+
+
+def _starts_extension(cfg: GpuTrainConfig, saved_hash: str, it: int) -> bool:
+    """Début d'une prolongation (ADR-019) : checkpoint du run non prolongé, prolongation commencée au plus tôt à son
+    itération (le passé est inchangé)."""
+    return cfg.extend_from_it >= it > 0 and saved_hash == config_hash(_unextended(cfg))
 
 
 class TrainingAborted(RuntimeError):
@@ -293,9 +325,9 @@ def train(
     log: Callable[[str], None] = print,
     stop: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
-    """Entraîne jusqu'à `total_iterations`, ou jusqu'à un arrêt demandé : `max_hours` dépassé, fichier
-    `run_dir/STOP`, ou `stop(itération)` vrai. Un arrêt demandé écrit un checkpoint avant de rendre la main. Rend le
-    dernier enregistrement du journal."""
+    """Entraîne jusqu'à `last_iteration` (fin d'origine ou de la prolongation), ou jusqu'à un arrêt demandé :
+    `max_hours` dépassé, fichier `run_dir/STOP`, ou `stop(itération)` vrai. Un arrêt demandé écrit un checkpoint avant
+    de rendre la main. Rend le dernier enregistrement du journal."""
     run_dir.mkdir(parents=True, exist_ok=True)
     if (run_dir / KILLED).exists():
         raise TrainingAborted(f"{run_dir / KILLED} : run arrêté par une garde ; reprise refusée sans décision humaine")
@@ -308,7 +340,12 @@ def train(
         path, state = found
         if not _resume_allowed(cfg, state["train_config_hash"], int(state["iteration"])):
             raise ValueError(f"{path.name} : configuration différente (hash) ; reprise refusée")
-        if _ends_generic_window(cfg, state["train_config_hash"], int(state["iteration"])):
+        if _starts_extension(cfg, state["train_config_hash"], int(state["iteration"])):
+            log(
+                f"ADR-019 : prolongation jusqu'à l'itération {cfg.extend_to_it}, LR {cfg.extend_lr_start:g} et "
+                f"entropie {cfg.extend_ent_start:g} à partir de l'itération {cfg.extend_from_it}"
+            )
+        elif _ends_generic_window(cfg, state["train_config_hash"], int(state["iteration"])):
             log(f"ADR-018 : fin des états génériques à l'itération {cfg.generic_until_it}, retour au GCO-S")
         elif state["train_config_hash"] != config_hash(cfg):
             log(f"amendement ADR-018 : états génériques à partir de l'itération {cfg.generic_from_it}")
@@ -352,7 +389,7 @@ def train(
         out: dict[str, float] = pending.pop("stats", {})
         return out
 
-    while it < cfg.total_iterations:
+    while it < cfg.last_iteration:
         why = None
         if cfg.max_hours and time.monotonic() - t_start > cfg.max_hours * 3600:
             why = "limite horaire atteinte"
@@ -430,13 +467,15 @@ def train(
             log(f"garde : {rec['guard']} ; restauration de {found[0].name}")
             continue
         append_jsonl(log_path, rec, fsync=False)
-        if cfg.eval_snapshot_every and (it % cfg.eval_snapshot_every == 0 or it == cfg.total_iterations):
+        if cfg.eval_snapshot_every and (
+            it % cfg.eval_snapshot_every == 0 or it in (cfg.total_iterations, cfg.last_iteration)
+        ):
             snap_dir.mkdir(parents=True, exist_ok=True)
             tmp = snap_dir / f"pi_it{it:08d}.pt.tmp"
             meta = {"iteration": it, "agent_steps": steps, "policy_version": col.policy_version}
             torch.save({"policy": col.policy.state_dict(), "train_config": dataclasses.asdict(cfg), **meta}, tmp)
             tmp.replace(snap_dir / f"pi_it{it:08d}.pt")
-        if time.monotonic() - last_ckpt >= cfg.checkpoint_every_s or it == cfg.total_iterations:
+        if time.monotonic() - last_ckpt >= cfg.checkpoint_every_s or it in (cfg.total_iterations, cfg.last_iteration):
             stats_late: dict[str, float] = {}
             pending_stats: dict[str, float] | None = None
             if thread is not None:

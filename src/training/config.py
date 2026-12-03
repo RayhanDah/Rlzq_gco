@@ -316,6 +316,9 @@ class RunConfig:
             del out["sil"]  # idem pour les configs d'avant la SIL
         if out["aux"] is None:
             del out["aux"]  # idem pour les configs d'avant la tâche auxiliaire (ADR-010 D8-2)
+        if not out["ppo"]["extend_from"]:  # idem pour les configs d'avant la prolongation (ADR-019)
+            for k in ("extend_from", "extend_to", "extend_lr_start", "extend_ent_start"):
+                del out["ppo"][k]
         return out
 
     def trajectory_dict(self) -> dict[str, Any]:

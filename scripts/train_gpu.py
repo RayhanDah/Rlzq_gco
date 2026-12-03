@@ -57,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--eval-snapshot-every", type=int, default=0)  # ADR-017 : instantané de π toutes les N it.
     p.add_argument("--generic-from-it", type=int, default=0, help="ADR-018 ; 0 : GCO-S")
     p.add_argument("--generic-until-it", type=int, default=0, help="ADR-018 : retour au GCO-S ; 0 : pas de fin")
+    p.add_argument("--extend-from-it", type=int, default=0, help="ADR-019 : début de la prolongation ; 0 : aucune")
+    p.add_argument("--extend-to-it", type=int, default=0, help="ADR-019 : nouvelle fin du run (itérations)")
+    p.add_argument("--extend-lr-start", type=float, default=0.0, help="ADR-019 : LR au début de la prolongation")
+    p.add_argument("--extend-ent-start", type=float, default=0.0, help="ADR-019 : entropie au début de la prolongation")
     p.add_argument("--p-kick-start", type=float, default=0.2)
     p.add_argument("--p-kick-end", type=float, default=0.8)
     p.add_argument("--seed", type=int, default=0)
@@ -88,6 +92,10 @@ def main(argv: list[str] | None = None) -> int:
         generic_until_it=a.generic_until_it,
         p_kick_start=a.p_kick_start,
         p_kick_end=a.p_kick_end,
+        extend_from_it=a.extend_from_it,
+        extend_to_it=a.extend_to_it,
+        extend_lr_start=a.extend_lr_start,
+        extend_ent_start=a.extend_ent_start,
         seed=a.seed,
     )
     t0 = time.time()

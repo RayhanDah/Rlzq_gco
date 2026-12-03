@@ -309,12 +309,14 @@ def test_stop_right_after_a_periodic_checkpoint_sees_the_joined_stats(
 
 
 def test_gco_s_config_hash_is_unchanged_by_generic_fields() -> None:
-    # Les runs GCO-S d'avant ADR-018 (gco_mm_s0) doivent garder leur hash : champs génériques hors hash à 0.
+    # Les runs GCO-S d'avant ADR-018 (gco_mm_s0) doivent garder leur hash : champs génériques (et de prolongation,
+    # ADR-019) hors hash à 0.
     from training.checkpoint import hash_config
-    from training.gpu_run import GENERIC_FIELDS, RUNTIME_ONLY, config_hash
+    from training.gpu_run import EXTEND_FIELDS, GENERIC_FIELDS, RUNTIME_ONLY, config_hash
 
     cfg = _cfg(3)
-    data = {k: v for k, v in dataclasses.asdict(cfg).items() if k not in RUNTIME_ONLY and k not in GENERIC_FIELDS}
+    new = (*RUNTIME_ONLY, *GENERIC_FIELDS, *EXTEND_FIELDS)
+    data = {k: v for k, v in dataclasses.asdict(cfg).items() if k not in new}
     assert config_hash(cfg) == hash_config(data)
     assert config_hash(dataclasses.replace(cfg, generic_from_it=2)) != config_hash(cfg)
 
@@ -409,3 +411,39 @@ def test_generic_window_ends_at_its_checkpoint_and_run_goes_back_to_gco_s(sim_ok
     assert all(x["p_kick"] == 0.0 for x in lines[1:3])
     assert all(x["p_kick"] == 1.0 and x["generic_starts"] == 0 for x in lines[3:])
     assert rec["iteration"] == 5
+
+
+def test_extension_fields_leave_the_config_hash_unchanged_when_unused() -> None:
+    # Arrange
+    cfg = _cfg(6)
+    # Act / Assert : hash d'avant ADR-019 inchangé ; une prolongation le change.
+    assert config_hash(cfg) == config_hash(dataclasses.replace(cfg, extend_lr_start=3e-4))
+    assert config_hash(cfg) != config_hash(_extended(cfg, 3, 9))
+    assert cfg.last_iteration == 6 and _extended(cfg, 3, 9).last_iteration == 9
+
+
+def _extended(cfg: GpuTrainConfig, start: int, end: int) -> GpuTrainConfig:
+    return dataclasses.replace(
+        cfg, extend_from_it=start, extend_to_it=end, extend_lr_start=2e-3, extend_ent_start=0.004
+    )
+
+
+def test_extension_resumes_from_its_checkpoint_and_trains_past_the_old_total(sim_ok: None, tmp_path: Path) -> None:
+    # Arrange : run de 6 it. arrêté à l'it. 3.
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    base = _cfg(6)
+    train(base, GpuEnv, run, ck, log=lambda m: None, stop=lambda it: it >= 3)
+    # Act / Assert : une prolongation qui commencerait avant le checkpoint réécrirait le passé : refusée.
+    with pytest.raises(ValueError, match="hash"):
+        train(_extended(base, 2, 9), GpuEnv, run, ck, log=lambda m: None)
+    # Act : prolongation à 9 it. à partir de l'it. 3, en deux sessions.
+    ext = _extended(base, 3, 9)
+    logs: list[str] = []
+    train(ext, GpuEnv, run, ck, log=logs.append, stop=lambda it: it >= 5)
+    rec = train(ext, GpuEnv, run, ck, log=lambda m: None)
+    # Assert : reprise journalisée, run sans trou jusqu'à la nouvelle fin, LR remonté à l'it. 3.
+    assert any("prolongation" in m for m in logs)
+    lines = [json.loads(x) for x in (run / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [x["iteration"] for x in lines] == list(range(9))
+    assert rec["iteration"] == 8
+    assert lines[3]["lr"] == pytest.approx(ext.ppo().lr_at(3)) and ext.ppo().lr_at(3) == pytest.approx(2e-3)

@@ -178,3 +178,17 @@ de l'it. 45 513, avant la ligne de reprise : l'analyse de la session 4 part de c
 - Retour au régime de la session 2 : même nombre d'épisodes par itération et même part de buts.
 - L'entropie baisse régulièrement (2,84 → 2,66), au rythme du calendrier d'`ent_coef` (0,0036 → 0,0027).
 - Reste 5 235 it. (1,85B) : ≈ 2,5 h d'entraînement au débit mesuré, plus ≈ 18 min de build et de smoke (estimé).
+
+### Tête-à-tête 1v1 de 18B (it. 50 868), 2026-12-03
+Même protocole que pour 15B : `scripts/eval.py --a v2:<18B> --b <B> --episodes 4000 --n-envs 128 --seed 0 --out
+runs/gco_mm_s0_tournament/mm18B_vs_<B>.json`, avec `ROCKETGPU_PY_DIR` et `ROCKETGPU_COLLISION_MESH_DIR` comme plus haut ;
+laptop CPU, commit 9f6c091 ; 311 s et 204 s.
+
+| Adversaire | V / D / N | Victoires décisives | Elo décisif |
+|---|---|---|---|
+| `gco_mm_s0` 15B (it. 42 390) | 2 911 / 1 054 / 35 | 73,4 % [72,2, 74,6] | **+176** [+166, +187] |
+| `long_s0` 9,4B (it. 174 382) | 3 928 / 55 / 17 | 98,6 % [98,3, 98,9] | **+742** [+703, +780] |
+
+- 18B bat nettement 15B : le progrès continue entre 15B et 18B, malgré la fenêtre générique et le crash de la session 3.
+- Contre `long_s0`, l'écart reste du même ordre que celui de 15B (+782 [+738, +825]) : les IC se chevauchent, cet
+  adversaire ne départage plus les instantanés récents.

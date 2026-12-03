@@ -12,8 +12,8 @@ durée de session, mode essai). Le kernel ne possède aucun identifiant Kaggle e
 4. quoi qu'il arrive, archive le run dans /kaggle/working/bundle.tar et écrit relay-out.json (empreinte, itération,
    statut), récupérés par `kaggle_long.py fetch`.
 Toute session d'entraînement commence par ce smoke (≈ 3 min, estimé) et s'arrête s'il échoue.
-Mode smoke (CONFIG["smoke"]) : build CUDA puis 60 itérations du mélange réel sur 2 T4 (états génériques dès la 30e,
-ADR-018), sans dataset ni reprise.
+Mode smoke (CONFIG["smoke"]) : build CUDA puis 70 itérations du mélange réel sur 2 T4 (états génériques dès la 30e,
+ADR-018 ; calendrier prolongé dès la 45e, ADR-019), sans dataset ni reprise.
 """
 
 from __future__ import annotations
@@ -41,7 +41,8 @@ RG141_PATCH = "kaggle/probe/patches/rocketgpu-1.4.1-sm75-assume-aligned.patch"
 # Mélange réel d'ADR-017 ; it. 0-29 en GCO-S puis 30-59 avec 80 % d'états génériques (ADR-018) : coût mesuré du chemin.
 SMOKE_ARGS = ["--name", "smoke", "--iters", "60", "--arenas", "1:2048,2:1024,3:683", "--learner-device", "cuda:1",
               "--overlap", "--eval-snapshot-every", "30", "--generic-from-it", "30", "--p-kick-start", "0.2",
-              "--p-kick-end", "0.2"]  # fmt: skip
+              "--p-kick-end", "0.2", "--extend-from-it", "45", "--extend-to-it", "70", "--extend-lr-start", "1e-4",
+              "--extend-ent-start", "0.003"]  # fmt: skip
 BUNDLE_TAR = "bundle.tar"
 T0 = time.time()
 REPORT: dict[str, object] = {"steps": {}}

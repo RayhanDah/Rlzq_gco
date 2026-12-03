@@ -61,6 +61,13 @@ class PPOConfig:
     adv_norm_eps: float = 1e-8
     recompute_advantages: bool = True  # §1.1 et paper_logo §12 (WM §3.5) : avantages recalculés à chaque epoch
     max_staleness: int = 1  # §1.3 : staleness ≤ 1
+    # Prolongation (ADR-019) : à partir de l'itération `extend_from` (0 : aucune), LR et entropie repartent de
+    # `extend_lr_start` et `extend_ent_start` et décroissent linéairement vers `lr_end` et `ent_coef_end` à la dernière
+    # itération `extend_to - 1`. Avant `extend_from`, le calendrier d'origine est inchangé.
+    extend_from: int = 0
+    extend_to: int = 0
+    extend_lr_start: float = 0.0
+    extend_ent_start: float = 0.0
 
     def __post_init__(self) -> None:
         checks = {
@@ -76,6 +83,7 @@ class PPOConfig:
             "minibatch_size ≥ 4": self.minibatch_size >= 4,  # garantit ≥ 2 échantillons par minibatch équilibré
             "target_batch_size ≥ 2": self.target_batch_size >= 2,
             "max_staleness ≥ 0": self.max_staleness >= 0,
+            "prolongation valide": self._extension_ok(),
         }
         bad = [k for k, ok in checks.items() if not ok]
         if bad:
@@ -87,11 +95,28 @@ class PPOConfig:
             return 1.0
         return min(max(iteration, 0) / (self.total_iterations - 1), 1.0)
 
+    def _extension_ok(self) -> bool:
+        if not (self.extend_from or self.extend_to or self.extend_lr_start or self.extend_ent_start):
+            return True
+        return (
+            1 <= self.extend_from < self.extend_to - 1 and self.extend_lr_start > 0.0 and self.extend_ent_start >= 0.0
+        )
+
+    def _extended(self, iteration: int) -> float | None:
+        """Fraction de la prolongation dans [0, 1], ou None avant elle (ou sans prolongation)."""
+        if not self.extend_from or iteration < self.extend_from:
+            return None
+        return min((iteration - self.extend_from) / (self.extend_to - 1 - self.extend_from), 1.0)
+
     def lr_at(self, iteration: int) -> float:
+        if (g := self._extended(iteration)) is not None:
+            return self.extend_lr_start + g * (self.lr_end - self.extend_lr_start)
         f = self.progress(iteration)
         return self.lr_start + f * (self.lr_end - self.lr_start)
 
     def ent_coef_at(self, iteration: int) -> float:
+        if (g := self._extended(iteration)) is not None:
+            return self.extend_ent_start + g * (self.ent_coef_end - self.extend_ent_start)
         f = self.progress(iteration)
         return self.ent_coef_start + f * (self.ent_coef_end - self.ent_coef_start)
 

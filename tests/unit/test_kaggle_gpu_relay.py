@@ -56,6 +56,10 @@ def test_train_args_fix_the_adr017_budget(kl: ModuleType) -> None:
     # ADR-018 : états génériques à partir du pack de fin de session 2 (it. 44 414), calendrier de la spec §2.3.
     assert get("--generic-from-it") == "44414" and get("--p-kick-start") == "0.2" and get("--p-kick-end") == "0.8"
     assert get("--generic-until-it") == "45513"  # retour au GCO-S après le crash de la session 3
+    # ADR-019 : prolongation à 100B depuis le pack de fin de session 4, LR remonté à 8e-5, entropie continue.
+    assert get("--extend-from-it") == "51281" and get("--extend-to-it") == "282576"
+    assert 282576 * 353_888 >= 100e9 > 282575 * 353_888
+    assert get("--extend-lr-start") == "8e-05" and get("--extend-ent-start") == "0.002741"
 
 
 def test_fresh_pack_is_empty_and_refused_when_run_exists(kl: ModuleType, tmp_path: Path) -> None:
@@ -77,6 +81,20 @@ def test_rendered_gpu_kernel_compiles_and_carries_train_args(kl: ModuleType) -> 
     assert "--patch" in src and "sm75p" in src and not kl.kr.SECRET_RE.search(src)
     trial = kl.kernel_config("https://github.com/o/r.git", "abc", False, "f" * 64, max_iterations=30)
     assert trial["session_s"] == 30 * 60 and trial["max_iterations"] == 30
+
+
+def test_preflight_smoke_exercises_the_generic_states_and_the_extension() -> None:
+    # Arrange
+    k = _load(ROOT / "kaggle" / "train" / "gpu_kernel.py", "gpu_kernel_smoke_args")
+    args = list(k.SMOKE_ARGS)
+
+    def get(flag: str) -> int:
+        return int(args[args.index(flag) + 1])
+
+    # Act / Assert : génériques (ADR-018) puis prolongation (ADR-019) avant la fin du smoke, sur le même commit.
+    assert get("--generic-from-it") < get("--iters") < get("--extend-to-it")
+    assert get("--generic-from-it") < get("--extend-from-it") < get("--extend-to-it") - 1
+    assert "--extend-lr-start" in args and "--extend-ent-start" in args
 
 
 def _kernel(tmp_path: Path, record: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> ModuleType:

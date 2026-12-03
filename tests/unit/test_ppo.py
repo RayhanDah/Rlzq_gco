@@ -358,3 +358,20 @@ def test_overlap_reuses_one_learner_thread_until_close() -> None:
     assert not any(t.name.startswith("ppo-learner") for t in threading.enumerate())
     trainer.iterate()  # utilisable après close() : le fil est recréé
     trainer.close()
+
+
+def test_extended_schedule_keeps_the_past_and_decays_to_the_new_end() -> None:
+    # Arrange : run de 11 it. (LR 2e-4 → 5e-5), prolongé à 31 it. à partir de l'it. 8, LR remonté à 1e-4.
+    base = PPOConfig(total_iterations=11)
+    ext = PPOConfig(total_iterations=11, extend_from=8, extend_to=31, extend_lr_start=1e-4, extend_ent_start=0.004)
+    # Act / Assert : passé identique avant l'it. 8.
+    assert all(ext.lr_at(i) == base.lr_at(i) and ext.ent_coef_at(i) == base.ent_coef_at(i) for i in range(8))
+    # Nouveau départ à l'it. 8, décroissance linéaire jusqu'aux valeurs finales à la dernière itération (30).
+    assert ext.lr_at(8) == pytest.approx(1e-4) and ext.ent_coef_at(8) == pytest.approx(0.004)
+    assert ext.lr_at(19) == pytest.approx(7.5e-5) and ext.ent_coef_at(19) == pytest.approx(0.003)
+    assert ext.lr_at(30) == pytest.approx(5e-5) and ext.lr_at(99) == pytest.approx(5e-5)
+    assert ext.ent_coef_at(30) == pytest.approx(0.002)
+    for bad in ({"extend_to": 8}, {"extend_lr_start": 0.0}, {"extend_from": 0}):
+        kw = {"extend_from": 8, "extend_to": 31, "extend_lr_start": 1e-4, "extend_ent_start": 0.004, **bad}
+        with pytest.raises(ValueError):
+            PPOConfig(total_iterations=11, **kw)
