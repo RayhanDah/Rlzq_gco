@@ -10,6 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from _helpers import assert_close  # noqa: E402
 from test_ppo import Corridor, _ManualAdam, _small_cfg  # noqa: E402
 
 from models import PolicyNet, ValueNet  # noqa: E402
@@ -50,7 +51,7 @@ def test_gpu_learner_matches_reference_learner_in_fp32(masked: bool) -> None:
     # Assert : amp ignoré sur CPU ; mêmes opérations, à l'ordre près des réductions.
     assert not gpu.amp
     for a, b in zip([*pol.parameters(), *val.parameters()], [*pol2.parameters(), *val2.parameters()], strict=True):
-        torch.testing.assert_close(b, a, rtol=0, atol=1e-6)
+        assert_close(b, a, rtol=0, atol=1e-6)
     for k in ("policy_loss", "value_loss", "entropy", "approx_kl", "explained_variance"):
         assert s_gpu[k] == pytest.approx(getattr(s_ref, k), abs=1e-5), k
     assert s_gpu["n_samples"] == s_ref.n_samples and gpu.version == ref.version == 1

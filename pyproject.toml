@@ -13,6 +13,7 @@ dev = [
     "pytest",
     "kaggle==2.2.5",
     "six>=1.17.0",
+    "pytest-xdist>=3.8.0",
 ]
 learn = [
     "torch==2.15.0",
@@ -55,4 +56,4 @@ ignore_missing_imports = true  # pas de stubs installés (types-PyYAML non ajout
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]  # layout src/ : les paquets s'importent comme `rewards`, `env`... (mypy fait de même)
-addopts = "-ra"
+addopts = "-ra -n 4"  # pytest-xdist pour tests/unit seul (budget < 60 s) ; tout autre lancement reste en série (tests/conftest.py)

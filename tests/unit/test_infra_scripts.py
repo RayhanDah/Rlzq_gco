@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -368,8 +369,20 @@ def test_probe_p3_part_embeds_training_loop() -> None:
     assert all("--iters" in extra for _, extra in ns["P3_CONFIGS"])  # type: ignore[attr-defined]
 
 
-def test_bench_learner_runs_on_cpu_and_reports(tmp_path: Path) -> None:
+def test_bench_learner_runs_on_cpu_and_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_ppo import _ManualAdam
+
     bl = load("scripts/bench_learner_gpu.py")
+    real_learner = bl.GpuLearner
+
+    def learner_sans_torch_optim(pi: Any, v: Any, cfg: Any, dev: Any, **kw: Any) -> Any:
+        # Premier `torch.optim.Adam` du processus = import de `torch._dynamo` et de sympy (≈ 4 s mesuré, 2026-12-03) ;
+        # même convention que `test_gpu_ppo.py`. Le vrai Adam reste exercé hors de `tests/unit`.
+        return real_learner(
+            pi, v, cfg, dev, optimizer=_ManualAdam([*pi.parameters(), *v.parameters()], cfg.lr_start), **kw
+        )
+
+    monkeypatch.setattr(bl, "GpuLearner", learner_sans_torch_optim)
 
     rc = bl.main(
         ["--device", "cpu", "--agents", "30", "--steps", "4", "--iters", "1", "--warmup", "0", "--minibatch", "64",

@@ -40,7 +40,7 @@ Python 3.12, [`uv`](https://docs.astral.sh/uv/) :
 uv sync
 uv run python scripts/fetch_meshes.py      # meshes de collision (non versionnés)
 uv run python scripts/build_rocketgpu.py   # compile le simulateur
-uv run pytest -q tests/unit
+uv run pytest -q tests/unit                # 4 processus (pytest-xdist) ; un test isolé : ajouter -n 0
 uv run python scripts/train.py configs/smoke.yaml
 ```
 

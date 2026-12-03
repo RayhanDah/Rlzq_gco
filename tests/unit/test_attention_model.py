@@ -6,6 +6,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from _helpers import assert_close  # noqa: E402
+
 from models.attention import AttentionPolicy, AttentionValue  # noqa: E402
 from obs.tokens import MAX_OTHERS, SELF_DIM, TOK_PRESENT, TOKEN_DIM, TOKEN_OBS_DIM  # noqa: E402
 
@@ -41,7 +43,7 @@ def test_permutation_of_present_tokens_is_invariant(n_present: int) -> None:
     tok = obs[:, SELF_DIM:].view(32, MAX_OTHERS, TOKEN_DIM)
     tok_p[:, :n_present] = tok[:, perm]
     with torch.no_grad():
-        torch.testing.assert_close(pi(obs_p), pi(obs), rtol=0, atol=1e-6)  # ordre des sommes : quelques ulp
+        assert_close(pi(obs_p), pi(obs), rtol=0, atol=1e-6)  # ordre des sommes : quelques ulp
 
 
 def test_absent_token_content_has_no_effect() -> None:
@@ -82,4 +84,4 @@ def test_narrow_token_encoder_keeps_shapes_and_permutation_invariance() -> None:
     t = perm[:, SELF_DIM:].view(8, MAX_OTHERS, TOKEN_DIM)
     t[:, :3] = obs[:, SELF_DIM:].view(8, MAX_OTHERS, TOKEN_DIM)[:, [2, 0, 1]]
     with torch.no_grad():
-        torch.testing.assert_close(pi(perm), pi(obs), rtol=0, atol=1e-6)
+        assert_close(pi(perm), pi(obs), rtol=0, atol=1e-6)
