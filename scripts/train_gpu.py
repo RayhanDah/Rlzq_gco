@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--stop-at", type=int, default=0, help="arrêt propre (checkpoint) à cette itération (essai)")
     p.add_argument("--eval-snapshot-every", type=int, default=0)  # ADR-017 : instantané de π toutes les N it.
     p.add_argument("--generic-from-it", type=int, default=0, help="ADR-018 ; 0 : GCO-S")
+    p.add_argument("--generic-until-it", type=int, default=0, help="ADR-018 : retour au GCO-S ; 0 : pas de fin")
     p.add_argument("--p-kick-start", type=float, default=0.2)
     p.add_argument("--p-kick-end", type=float, default=0.8)
     p.add_argument("--seed", type=int, default=0)
@@ -84,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         max_hours=a.max_hours,
         eval_snapshot_every=a.eval_snapshot_every,
         generic_from_it=a.generic_from_it,
+        generic_until_it=a.generic_until_it,
         p_kick_start=a.p_kick_start,
         p_kick_end=a.p_kick_end,
         seed=a.seed,

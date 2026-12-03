@@ -16,7 +16,7 @@ torch = pytest.importorskip("torch")
 
 from env.gpu_env import GpuEnv, GpuSimUnavailableError  # noqa: E402
 from training.checkpoint import CheckpointManager  # noqa: E402
-from training.gpu_run import KILLED, GpuTrainConfig, TrainingAborted, _restore, build, train  # noqa: E402
+from training.gpu_run import KILLED, GpuTrainConfig, TrainingAborted, _restore, build, config_hash, train  # noqa: E402
 
 
 def _cfg(iters: int) -> GpuTrainConfig:
@@ -377,3 +377,35 @@ def test_scratch_sim_is_allocated_at_build_when_generic_is_scheduled(sim_ok: Non
     col, _learner, _sp = build(cfg, GpuEnv)
     # Assert
     assert all((e._scratch is not None) == bool(generic_from_it) for e in col.envs)
+
+
+def test_p_kick_returns_to_one_from_generic_until_it() -> None:
+    cfg = dataclasses.replace(_cfg(10), generic_from_it=4, generic_until_it=6, p_kick_start=0.2, p_kick_end=0.8)
+    assert [cfg.p_kick(i) for i in (3, 6, 9)] == [1.0, 1.0, 1.0]
+    assert cfg.p_kick(5) == pytest.approx(0.2 + 0.6 / 6)
+    # le hash d'un amendement sans fin (until = 0) reste celui des checkpoints déjà écrits
+    amended = dataclasses.replace(_cfg(10), generic_from_it=4)
+    assert config_hash(dataclasses.replace(amended, generic_until_it=0)) == config_hash(amended)
+    assert config_hash(dataclasses.replace(amended, generic_until_it=6)) != config_hash(amended)
+
+
+def test_generic_window_ends_at_its_checkpoint_and_run_goes_back_to_gco_s(sim_ok: None, tmp_path: Path) -> None:
+    # Arrange : run amendé (génériques dès l'it. 1) arrêté à l'itération 3.
+    run, ck = tmp_path / "run", tmp_path / "ck"
+    amended = dataclasses.replace(_cfg(6), generic_from_it=1, p_kick_start=0.0, p_kick_end=0.0)
+    train(amended, GpuEnv, run, ck, log=lambda m: None, stop=lambda it: it >= 3)
+    # Act / Assert : finir la fenêtre avant le checkpoint réécrirait le passé : refusé.
+    with pytest.raises(ValueError, match="hash"):
+        train(dataclasses.replace(amended, generic_until_it=2), GpuEnv, run, ck, log=lambda m: None)
+    # Act : fin des états génériques à l'itération du checkpoint (3), puis une session de plus avec la même config.
+    ended = dataclasses.replace(amended, generic_until_it=3)
+    logs: list[str] = []
+    train(ended, GpuEnv, run, ck, log=logs.append, stop=lambda it: it >= 4)
+    rec = train(ended, GpuEnv, run, ck, log=lambda m: None)
+    # Assert : reprise journalisée, GCO-S (p_kick = 1, aucun départ générique) à partir de l'it. 3, run sans trou.
+    assert any("fin des états génériques" in m for m in logs)
+    lines = [json.loads(x) for x in (run / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [x["iteration"] for x in lines] == [0, 1, 2, 3, 4, 5]
+    assert all(x["p_kick"] == 0.0 for x in lines[1:3])
+    assert all(x["p_kick"] == 1.0 and x["generic_starts"] == 0 for x in lines[3:])
+    assert rec["iteration"] == 5

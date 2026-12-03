@@ -77,6 +77,21 @@ branchement dans l'env tout GPU (`src/env/gpu_env.py`), où RocketGPU 1.4.1 n'of
   tiennent dans une session de 12 h : le surcoût ne compromet pas le budget. `--generic-from-it 44414` est ajouté aux
   arguments du relais. La reprise du vrai checkpoint it. 44 414 est vérifiée acceptée en local
   (`_resume_allowed` = True, p_kick 0,2 → 0,8).
+- **Session 3 (2026-12-03, kernel v7, 71d9323)** : crash après 43 min, à l'it. 45 576, sur une assertion CUDA :
+  probabilités d'action non finies dans `torch.multinomial`. Cela arrive après environ 200 000 départs génériques, alors
+  qu'aucun crash n'a eu lieu en 44 000 it. de GCO-S. Ce qui est écarté :
+  - les tirages du sampler : 1,2 M tirages, tous finis et normés ;
+  - une course de flux CUDA : les flux internes de RocketGPU rejoignent le flux appelant
+    (`rocketgpu_cuda.cu:3569-3752`) ;
+  - le chemin CPU : 156 000 départs génériques en 1v1 sans valeur non finie, |obs| ≤ 8,2 (laptop, 2026-12-03).
+
+  Cause non établie. Hypothèse non vérifiée : un état interne du solveur GPU (manifolds, caches de paires, roues) n'est
+  pas réinitialisé par le recollage `PreserveInternal`.
+- **Décision de l'utilisateur (2026-12-03) : retour au GCO-S.** Le champ `generic_until_it` est ajouté : p_kick = 1 à
+  partir de cette itération. Il est hors du hash tant qu'il vaut 0, donc les checkpoints de l'amendement gardent le
+  leur. Une reprise qui clôt la fenêtre est acceptée si `generic_until_it` ≥ l'itération du checkpoint (journal :
+  « fin des états génériques »). `gco_mm_s0` est donc **GCO-S, sauf les it. 44 414 à 45 512 (≈ 0,39B) en GCO-std
+  (p_kick 0,20 → 0,26)**.
 - Critères de révision :
   - le smoke T4 montre un surcoût de débit > 15 % : on réduit les transferts complets avant la session 3, ou on
     reporte ;

@@ -83,15 +83,17 @@ class GpuTrainConfig:
     max_hours: float = 0.0  # 0 : pas de limite horaire
     eval_snapshot_every: int = 0  # instantané de π pour l'éval hors ligne toutes les N itérations (0 : aucun)
     # États initiaux génériques (spec §2.3, GCO-std ; ADR-018) : à partir de l'itération `generic_from_it` (0 : jamais,
-    # GCO-S), p_kick va linéairement de `p_kick_start` à `p_kick_end` à la dernière itération.
+    # GCO-S), p_kick va linéairement de `p_kick_start` à `p_kick_end` à la dernière itération ; à partir de
+    # `generic_until_it` (0 : pas de fin), retour au GCO-S (p_kick = 1).
     generic_from_it: int = 0
+    generic_until_it: int = 0
     p_kick_start: float = 0.2
     p_kick_end: float = 0.8
 
     def p_kick(self, it: int) -> float:
         """Proportion de kickoffs parmi les départs d'épisode à l'itération `it`."""
         g = self.generic_from_it
-        if g <= 0 or it < g:
+        if g <= 0 or it < g or 0 < self.generic_until_it <= it:
             return 1.0
         frac = min(1.0, (it - g) / max(1, self.total_iterations - g))
         return self.p_kick_start + (self.p_kick_end - self.p_kick_start) * frac
@@ -123,8 +125,9 @@ class GpuTrainConfig:
 
 
 RUNTIME_ONLY = ("max_hours", "checkpoint_every_s", "eval_snapshot_every")
-GENERIC_FIELDS = ("generic_from_it", "p_kick_start", "p_kick_end")
-"""Champs d'ADR-018 : hors du hash tant que `generic_from_it` = 0, pour que les runs GCO-S d'avant gardent leur hash."""
+GENERIC_FIELDS = ("generic_from_it", "generic_until_it", "p_kick_start", "p_kick_end")
+"""Champs d'ADR-018 : hors du hash tant que `generic_from_it` = 0, pour que les runs GCO-S d'avant gardent leur hash ;
+`generic_until_it` aussi tant qu'il vaut 0, pour que les checkpoints d'un amendement sans fin gardent le leur."""
 KILLED = "KILLED"
 """Fichier écrit dans le dossier du run par un STOP de garde (K2, K3, K5) : la reprise est refusée tant qu'il existe
 (décision humaine requise, ADR-014 D4 / ADR-017 D4)."""
@@ -136,6 +139,8 @@ def config_hash(cfg: GpuTrainConfig) -> str:
     if cfg.generic_from_it == 0:
         for k in GENERIC_FIELDS:
             data.pop(k)
+    elif cfg.generic_until_it == 0:
+        data.pop("generic_until_it")
     return hash_config(data)
 
 
@@ -145,8 +150,17 @@ def _resume_allowed(cfg: GpuTrainConfig, saved_hash: str, it: int) -> bool:
     inchangé)."""
     if saved_hash == config_hash(cfg):
         return True
-    base = dataclasses.replace(cfg, generic_from_it=0)
+    if _ends_generic_window(cfg, saved_hash, it):
+        return True
+    base = dataclasses.replace(cfg, generic_from_it=0, generic_until_it=0)
     return cfg.generic_from_it >= it and saved_hash == config_hash(base)
+
+
+def _ends_generic_window(cfg: GpuTrainConfig, saved_hash: str, it: int) -> bool:
+    """Fin des états génériques (ADR-018) : checkpoint d'un amendement sans fin, fenêtre close au plus tôt à son
+    itération (le passé est inchangé)."""
+    u = cfg.generic_until_it
+    return u >= it > 0 and u > 0 and saved_hash == config_hash(dataclasses.replace(cfg, generic_until_it=0))
 
 
 class TrainingAborted(RuntimeError):
@@ -294,7 +308,9 @@ def train(
         path, state = found
         if not _resume_allowed(cfg, state["train_config_hash"], int(state["iteration"])):
             raise ValueError(f"{path.name} : configuration différente (hash) ; reprise refusée")
-        if state["train_config_hash"] != config_hash(cfg):
+        if _ends_generic_window(cfg, state["train_config_hash"], int(state["iteration"])):
+            log(f"ADR-018 : fin des états génériques à l'itération {cfg.generic_until_it}, retour au GCO-S")
+        elif state["train_config_hash"] != config_hash(cfg):
             log(f"amendement ADR-018 : états génériques à partir de l'itération {cfg.generic_from_it}")
         _set_p_kick(col, cfg.p_kick(int(state["iteration"])))
         it, steps = _restore(state, col, learner, sp)

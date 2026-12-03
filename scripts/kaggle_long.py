@@ -69,8 +69,9 @@ class Profile(NamedTuple):
 GCO_MM_TRAIN_ARGS = (
     "--name", "gco_mm_s0", "--iters", "56516", "--arenas", "1:2048,2:1024,3:683", "--learner-device", "cuda:1",
     "--overlap", "--snapshot-every", "50", "--refresh-every", "10", "--eval-snapshot-every", "2826", "--seed", "0",
-    # ADR-018 (choix de l'utilisateur, 2026-12-03) : GCO-std à partir de la session 3, reprise du pack it. 44 414.
-    "--generic-from-it", "44414", "--p-kick-start", "0.2", "--p-kick-end", "0.8",
+    # ADR-018 (choix de l'utilisateur, 2026-12-03) : GCO-std pendant la session 3 (it. 44 414 à 45 513), puis retour au
+    # GCO-S après le crash NaN de cette session (choix de l'utilisateur) ; la fenêtre reste dans le hash du run.
+    "--generic-from-it", "44414", "--generic-until-it", "45513", "--p-kick-start", "0.2", "--p-kick-end", "0.8",
 )  # fmt: skip
 PROFILES = {
     "long_s0": Profile(

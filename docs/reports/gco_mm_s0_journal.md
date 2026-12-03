@@ -139,3 +139,16 @@ L'Elo décisif vaut 400·log10(p / (1 − p)) ; l'IC est celui de Wilson à 95 %
 - Contre le dernier instantané de `long_s0`, l'écart dépasse de loin le seuil de +100 Elo d'ADR-017. **Ce n'est pas
   encore le critère de succès** : il faut l'étalon *meilleur* instantané de `long_s0`, un SPRT pré-enregistré et
   l'instantané final.
+
+## Session 3 — 2026-12-03 (crash)
+| Élément | Valeur |
+|---|---|
+| Kernel | `rlgco-gco-mm-s0-t4` v7, 2 × T4, commit 71d9323, `--session-hours 5` ; v6 (12 h) annulé en file |
+| Lancement | démarré 10 h 51 UTC, pack it. 44 414 (sha 588e0ee5), états génériques dès 44 414 (ADR-018) |
+| Durée | 3 739 s : build CUDA 1 025 s, smoke préalable 132 s (vert), entraînement 2 556 s, **code 1** (`run_failed`) |
+| Itérations | 44 414 → 45 575 ; checkpoints archivés jusqu'à 45 513 (16,1B) ; `sync --apply` 44 414 → 45 513 |
+| Débit | médiane 161,9k pas appris/s avec p_kick 0,20 → 0,26 (≈ 183 départs génériques par it.), contre 205,1k en session 2 |
+| Santé jusqu'au crash | aucune valeur non finie dans le journal ; KL ≈ 0,007 ; entropie 2,80 ; ≈ 230 buts par it. ; 5 `grad_norm` infinis (fp16) |
+| Crash | it. 45 576, pendant la collecte : `Assertion probability tensor contains either inf, nan or element < 0` (CUDA) |
+
+Diagnostic et suite : ADR-018, section Conséquences. Retour au GCO-S à partir de l'it. 45 513 (`--generic-until-it`).
