@@ -94,3 +94,48 @@ it. 5–29 en GCO-S, it. 32–59 avec p_kick = 0,2.
 Surcoût **− 21,6 %** : au-delà du critère de révision d'ADR-018 (15 %). Politique neuve : les épisodes y finissent
 surtout par le no-touch ; le nombre de départs par it. est proche de celui du run réel (≈ 210 épisodes / it.), mais le
 coût réel avec p_kick 0,2 → 0,8 n'est pas mesuré. Aucune valeur non finie.
+
+### Évaluation contre l'aléatoire, session 2 (2026-12-03)
+Même commande et même protocole que pour la session 1 (512 épisodes par mode, `sample`, graine par défaut, laptop
+CPU, RocketGPU 1.4.1 CPU). Commits 048468d à 70437d6 : `scripts/eval_gpu.py` n'a pas changé entre eux.
+Sorties : `runs/gco_mm_s0_eval/`.
+
+| Instantané | Pas appris | 1v1 V / D / touche | 2v2 V / D / touche | 3v3 V / D / touche |
+|---|---|---|---|---|
+| it. 19 782 (rappel) | 7,0B | 58,2 / 7,8 / 99,2 % | 65,0 / 3,5 / 99,8 % | 62,1 / 1,4 / 100 % |
+| it. 22 608 | 8,0B | 18,8 / 2,3 / 78,9 % | 25,8 / 2,0 / 90,2 % | 37,1 / 2,7 / 97,9 % |
+| it. 25 434 | 9,0B | 31,8 / 2,3 / 89,8 % | 58,2 / 2,0 / 99,0 % | 68,8 / 2,9 / 99,4 % |
+| it. 28 260 | 10,0B | 51,4 / 2,1 / 98,2 % | 76,6 / 2,9 / 99,8 % | 86,3 / 3,1 / 100 % |
+| it. 31 086 | 11,0B | 88,5 / 0,6 / 100 % | 96,5 / 0,6 / 100 % | 98,8 / 0,6 / 100 % |
+| it. 33 912 | 12,0B | 91,2 / 1,2 / 100 % | 97,3 / 1,2 / 100 % | 99,0 / 0,6 / 100 % |
+| it. 36 738 | 13,0B | 99,2 / 0,0 / 100 % | 99,8 / 0,2 / 100 % | 100 / 0,0 / 100 % |
+| it. 39 564 | 14,0B | 99,4 / 0,0 / 100 % | 98,8 / 1,0 / 100 % | 100 / 0,0 / 100 % |
+| it. 42 390 | 15,0B | **99,2** / 0,4 / 100 % | **99,8** / 0,2 / 100 % | **99,8** / 0,2 / 100 % |
+
+Lecture :
+- **Creux à 8B**, plus profond que celui de 6B : 1v1 18,8 %, et la touche retombe à 78,9 %. Il coïncide avec le début
+  de la bascule vue en entraînement (fin des épisodes no-touch). Hypothèse : changement de stratégie en self-play ;
+  elle n'est pas vérifiée.
+- Ensuite, la progression est monotone dans les trois modes. À partir de 13B, l'aléatoire est battu à ≥ 99 % : ce
+  test est **saturé** et ne départage plus les instantanés. Seul le tête-à-tête mesure encore le progrès.
+
+### Tête-à-tête 1v1 de 15B (it. 42 390), 2026-12-03
+Il suit le même protocole que le tournoi de la session 1 :
+- `scripts/eval.py --a v2:<15B> --b <B> --episodes 4000 --n-envs 128 --seed 0 --out runs/gco_mm_s0_tournament/mm15B_vs_<B>.json` ;
+- `sample`, du kickoff au premier but ;
+- côtés échangés par paire ;
+- laptop CPU, commit 70437d6.
+
+L'Elo décisif vaut 400·log10(p / (1 − p)) ; l'IC est celui de Wilson à 95 %.
+
+| Adversaire | V / D / N | Victoires décisives | Elo décisif |
+|---|---|---|---|
+| `gco_mm_s0` 7B (it. 19 782) | 3 898 / 86 / 16 | 97,8 % [97,4, 98,2] | **+662** [+632, +694] |
+| `gco_mm_s0` 11B (it. 31 086) | 3 640 / 330 / 30 | 91,7 % [90,9, 92,4] | **+417** [+401, +433] |
+| `long_s0` 9,4B (it. 174 382) | 3 944 / 44 / 12 | 98,9 % [98,6, 99,1] | **+782** [+738, +825] |
+
+- Les nuls tombent sous 1 %, contre 81 à 92 % dans le tournoi de la session 1. Les parties se décident désormais.
+- 15B bat encore nettement 11B, alors que le test contre l'aléatoire est saturé depuis 13B : le progrès continue.
+- Contre le dernier instantané de `long_s0`, l'écart dépasse de loin le seuil de +100 Elo d'ADR-017. **Ce n'est pas
+  encore le critère de succès** : il faut l'étalon *meilleur* instantané de `long_s0`, un SPRT pré-enregistré et
+  l'instantané final.
