@@ -249,3 +249,99 @@ laptop CPU, commit 528b6cc ; 361 s, 165 s et 526 s.
   progrès ralentit (estimé à partir de deux paires, non ajusté).
 - `long_s0` reste saturé (+724, IC chevauchant +742 de 18B) : il ne départage plus rien.
 - Le test contre l'aléatoire n'a pas été refait : il est saturé depuis 13B.
+
+## Session 6 — 2026-12-05 (impasse au kickoff en self-play)
+| Élément | Valeur |
+|---|---|
+| Kernel | `rlgco-gco-mm-s0-t4` v10, 2 × T4, commit 4a64193, démarré ≈ 00 h 07 UTC |
+| Lancement | pack it. 73 787 (sha c54fa3e1), GCO-S, calendrier ADR-019 |
+| Durée | 39 917 s : build CUDA 975 s, smoke préalable 144 s (vert), entraînement 38 750 s, statut `paused` (arrêt horaire) |
+| Itérations | 73 787 → 96 282 (22 494 it., 7,96B pas appris) ; cumul **34,07B** (34 % du budget de 100B) |
+| Débit | médiane 207,0k pas appris/s (p10 199,0k, p90 212,6k), stable |
+| Santé | 0 KL > 0,05 (max 0,020) ; 109 `grad_norm` non finis dont 11 NaN, mises à jour fp16 sautées ; aucune garde ni restauration |
+| Calendrier | LR 7,71e-5 → 7,42e-5, `ent_coef` 0,00267 → 0,00260 ; p_kick = 1, 0 départ générique |
+| Réintégration | `fetch` puis `sync --apply` (2026-12-05), 13 fichiers, checkpoints jusqu'à `ckpt_000145_it00096282.pt` |
+
+Mesures sur `runs/gco_mm_s0/train.jsonl` (laptop, 2026-12-05).
+
+| Fenêtre (it.) | Épisodes / it. | Finis par but | Sans touche (fenêtre) | Entropie | Var. expliquée | Victoires self-play |
+|---|---|---|---|---|---|---|
+| 73 787–74 787 | 218,9 | 88,8 % | 267 | 2,00 | 0,863 | 52,3 % |
+| 78 000–79 000 | 214,8 | 87,6 % | 239 | 1,95 | 0,862 | 50,6 % |
+| 83 000–84 000 | 205,2 | 86,6 % | 177 | 1,89 | 0,861 | 51,1 % |
+| 88 000–89 000 | 243,8 | 55,8 % | 82 050 | 2,06 | 0,857 | 35,0 % |
+| 93 000–94 000 | 245,3 | 54,7 % | 86 032 | 2,05 | 0,857 | 34,2 % |
+| 95 282–96 282 | 255,8 | 47,4 % | 108 807 | 2,10 | 0,854 | 30,3 % |
+
+**Rupture à l'it. ≈ 86 200** (moyennes par 200 it.) : les épisodes sans touche passent de 0,2 à 14 par itération
+(86 200), puis 84 (87 000) et 116 (87 600). La part finie par but tombe de 86 % à 44–55 %. Les nuls contre le pool
+montent de 0 à 30–39 %, et la victoire contre le pool baisse de 51 % à 30–35 %. L'entropie remonte (1,93 → 2,10), KL et
+clip baissent (0,0060 → 0,0048, 0,051 → 0,040). La variance expliquée reste ≈ 0,86. Aucune garde ne voit cette rupture :
+elle n'est ni un NaN, ni une chute d'EV, ni une entropie sous le plancher.
+
+### Diagnostic : impasse au kickoff contre soi-même (2026-12-05)
+Mêmes variables `ROCKETGPU_*` que plus haut ; laptop CPU, commit 4a64193.
+
+1. **Contre l'aléatoire, rien ne change** (`scripts/eval_gpu.py`, 512 épisodes par mode, sorties
+   `runs/gco_mm_s0_eval/pi_it000{84780,87606,96084}.json`) : 30B, 31B et 34B gagnent 510 à 512 épisodes sur 512 dans
+   chaque mode, avec 100 % de touche.
+2. **Miroir** : `scripts/eval.py --a v2:<X> --b v2:<X> --episodes 1000 --n-envs 128 --seed 0`.
+
+   | Miroir | Nuls | Épisodes sans touche | Touche de A |
+   |---|---|---|---|
+   | 30B contre 30B (it. 84 780) | 2,7 % | 0 % | 100 % |
+   | 34B contre 34B (it. 96 084) | 58,0 % | **57,2 %** | 42,1 % |
+
+   Sorties gardées hors du dépôt (scratchpad de session, non durables) : à refaire avec `--out runs/...` si elles doivent
+   servir de preuve.
+3. **Contre les versions antérieures, 34B gagne encore** : aucun épisode sans touche dans les tête-à-tête ci-dessous.
+
+Lecture : la politique a appris à **ne pas engager le kickoff quand l'adversaire ne l'engage pas non plus**. Face à
+un adversaire qui va au ballon (aléatoire, versions ≤ 30B), elle joue et gagne. Face à elle-même, les deux voitures
+attendent jusqu'au no-touch de 20 s (nul, récompense 0). En GCO, un nul vaut mieux qu'un but encaissé : l'attente est
+une réponse rationnelle à un miroir qui contre-attaque bien. Le prix pour l'entraînement : ≈ 40 % des épisodes de la
+fin de session n'apportent aucun signal. En match réel (RLBot, sans no-touch), le comportement face à un bot qui attend
+n'est pas mesuré.
+
+### Tête-à-tête 1v1 de la session 6 (2026-12-05)
+Même protocole : `scripts/eval.py --a v2:<A> --b v2:<B> --episodes 4000 --n-envs 128 --seed 0 --out
+runs/gco_mm_s0_tournament/<A>_vs_<B>.json` ; laptop CPU, commit 4a64193 ; 218 à 339 s par paire.
+
+| Partie | V / D / N | Victoires décisives | Elo décisif |
+|---|---|---|---|
+| 30B (it. 84 780) contre 26B | 2 390 / 1 516 / 94 | 61,2 % [59,9, 62,5] | **+79** [+70, +88] |
+| 34B (it. 96 084) contre 30B | 2 231 / 1 685 / 84 | 57,0 % [55,7, 58,3] | **+49** [+40, +58] |
+| 34B contre 26B | 2 721 / 1 229 / 50 | 68,9 % [67,7, 70,1] | **+138** [+128, +148] |
+| 26B contre 22B (it. 62 172) | 2 538 / 1 388 / 74 | 64,6 % [63,4, 65,9] | **+105** [+95, +114] |
+
+- 34B reste plus fort que 30B malgré l'impasse en miroir, mais le gain par milliard de pas continue de baisser : ≈ +20
+  Elo/B de 26B à 30B, ≈ +12 Elo/B de 30B à 34B (deux paires, non ajusté).
+- 26B contre 22B, estimé à + 85 par différence dans la section précédente, vaut + 105 mesuré.
+
+### Échelle Elo de toutes les versions (2026-12-05)
+Bradley-Terry sur les 40 tête-à-tête 1v1 de `runs/gco_mm_s0_tournament/` (67 406 parties décisives, nuls exclus,
+fichier `trial_*` écarté), ajustement MM, ancre 1B = 0, IC à 95 % par 300 bootstraps binomiaux par paire, graine 0.
+Script de session (`ladder.py`, hors dépôt), 2026-12-05.
+
+| Version | It. | Elo | IC 95 % | Paires |
+|---|---|---|---|---|
+| 1B | 2 826 | 0 | ancre | 7 |
+| 2B | 5 652 | +406 | [+386, +425] | 7 |
+| 3B | 8 478 | +502 | [+483, +522] | 7 |
+| 4B | 11 304 | +544 | [+527, +564] | 7 |
+| 5B | 14 130 | +617 | [+596, +640] | 7 |
+| 6B | 16 956 | +615 | [+590, +637] | 7 |
+| `long_s0` 9,4B | 174 382 | +679 | [+656, +700] | 10 |
+| 7B | 19 782 | +740 | [+718, +761] | 8 |
+| 11B | 31 086 | +930 | [+897, +967] | 1 |
+| 15B | 42 390 | +1 347 | [+1 319, +1 378] | 4 |
+| 18B | 50 868 | +1 507 | [+1 480, +1 541] | 4 |
+| 22B | 62 172 | +1 610 | [+1 581, +1 645] | 2 |
+| 26B | 73 476 | +1 705 | [+1 674, +1 742] | 5 |
+| 30B | 84 780 | +1 787 | [+1 755, +1 824] | 2 |
+| 34B | 96 084 | +1 839 | [+1 808, +1 876] | 2 |
+
+- Les écarts très grands (15B contre 7B : 98 % de victoires) sont mal mesurés par Bradley-Terry : l'échelle est fiable
+  entre voisins, approximative pour les distances de plus de ≈ 400 Elo.
+- 11B et 22B ne tiennent qu'à une ou deux paires : leurs IC sont les plus larges du haut de l'échelle.
+- Entre 1B et 7B, beaucoup de parties sont nulles (no-touch) : l'Elo n'y porte que sur peu de parties décisives.
