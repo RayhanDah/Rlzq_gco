@@ -192,3 +192,60 @@ laptop CPU, commit 9f6c091 ; 311 s et 204 s.
 - 18B bat nettement 15B : le progrès continue entre 15B et 18B, malgré la fenêtre générique et le crash de la session 3.
 - Contre `long_s0`, l'écart reste du même ordre que celui de 15B (+782 [+738, +825]) : les IC se chevauchent, cet
   adversaire ne départage plus les instantanés récents.
+
+## Session 5 — 2026-12-03/04 (prolongation ADR-019, LR remonté)
+| Élément | Valeur |
+|---|---|
+| Kernel | `rlgco-gco-mm-s0-t4` v9, 2 × T4, commit 20d55a0, `--max-hours 10,768` |
+| Lancement | démarré ≈ 21 h 48 UTC, pack it. 51 281 (sha 21435749), GCO-S, calendrier ADR-019 |
+| Durée | 39 916 s : build CUDA 957 s, smoke préalable 148 s (vert), entraînement 38 778 s, statut `paused` (arrêt horaire) |
+| Itérations | 51 281 → 73 787 (22 506 it., 7,96B pas appris) ; cumul **26,11B** (26 % du budget de 100B) |
+| Débit | médiane 208,0k pas appris/s (p10 197,5k, p90 213,7k), stable |
+| Santé | 0 KL > 0,05 (max 0,027) ; 111 `grad_norm` non finis dont 9 NaN, mises à jour fp16 sautées ; aucune garde ni restauration |
+| Calendrier | LR 8e-5 → 7,71e-5, `ent_coef` 0,00274 → 0,00267 ; p_kick = 1, 0 départ générique |
+| Réintégration | `fetch` puis `sync --apply` (2026-12-04), 14 fichiers, checkpoints jusqu'à `ckpt_000112_it00073787.pt` |
+
+Mesures sur `runs/gco_mm_s0/train.jsonl` (laptop, 2026-12-04), à partir de la ligne de reprise.
+
+| Fenêtre (it.) | Épisodes / it. | Finis par but | Sans touche (fenêtre) | Entropie | Var. expliquée | Victoires self-play |
+|---|---|---|---|---|---|---|
+| 51 281–52 281 | 231,8 | 89,7 % | 281 | 2,42 | 0,874 | 50,0 % |
+| 55 000–56 000 | 224,1 | 88,5 % | 287 | 2,27 | 0,873 | 50,9 % |
+| 60 000–61 000 | 218,9 | 88,0 % | 313 | 2,22 | 0,867 | 51,1 % |
+| 65 000–66 000 | 216,8 | 88,0 % | 300 | 2,09 | 0,864 | 52,2 % |
+| 70 000–71 000 | 224,3 | 89,4 % | 271 | 1,98 | 0,866 | 52,7 % |
+| 72 787–73 787 | 221,9 | 88,4 % | 273 | 1,98 | 0,865 | 51,0 % |
+
+**Saut d'entropie à la remontée du LR** (moyennes par fenêtre) :
+
+| Fenêtre (it.) | Entropie | KL | Clip | LR |
+|---|---|---|---|---|
+| 50 781–51 281 (fin S4) | 2,64 | 0,0043 | 0,035 | 6,5e-5 |
+| 51 281–51 381 | 2,57 | 0,0088 | 0,071 | 8,0e-5 |
+| 51 781–52 281 | 2,36 | 0,0066 | 0,055 | 8,0e-5 |
+| 52 281–53 281 | 2,32 | 0,0064 | 0,052 | 8,0e-5 |
+
+- L'entropie perd 0,28 dans les 1 000 premières itérations, contre 0,18 sur toute la session 4. Ensuite elle reprend
+  une pente d'environ − 0,035 par 1 000 it. et finit à 1,92 (it. 73 786).
+- L'alerte K2 (`entropy_low`, < 2,25) s'allume à l'it. 52 242 et reste allumée sur 16 183 it. C'est une alerte seule :
+  le STOP K2 est coupé après 1B (ADR-017 I1) et le plancher de 0,45 est loin.
+- KL et clip reviennent vite à un niveau stable (≈ 0,0064 et 0,051), au-dessus de la session 4 comme attendu avec un
+  LR plus haut.
+
+### Tête-à-tête 1v1 de 26B (it. 73 476) et 22B (it. 62 172), 2026-12-04
+Même protocole que pour 18B : `scripts/eval.py --a v2:<A> --b <B> --episodes 4000 --n-envs 128 --seed 0 --out
+runs/gco_mm_s0_tournament/<A>_vs_<B>.json`, avec `ROCKETGPU_PY_DIR` et `ROCKETGPU_COLLISION_MESH_DIR` comme plus haut ;
+laptop CPU, commit 528b6cc ; 361 s, 165 s et 526 s.
+
+| Partie | V / D / N | Victoires décisives | Elo décisif |
+|---|---|---|---|
+| 26B contre `gco_mm_s0` 18B (it. 50 868) | 2 988 / 960 / 52 | 75,7 % [74,5, 76,8] | **+197** [+187, +208] |
+| 22B contre `gco_mm_s0` 18B (it. 50 868) | 2 589 / 1 358 / 53 | 65,6 % [64,3, 66,8] | **+112** [+103, +122] |
+| 26B contre `long_s0` 9,4B (it. 174 382) | 3 930 / 61 / 9 | 98,5 % [98,1, 98,8] | **+724** [+687, +760] |
+
+- Le progrès continue malgré la baisse d'entropie : 22B bat 18B, et 26B bat 18B plus nettement que 22B.
+  L'écart 26B contre 22B n'est pas mesuré (≈ + 85 par différence, estimé, non mesuré).
+- Le gain de 18B à 26B (+197 pour 8B) est du même ordre que celui de 15B à 18B (+176 pour 3B) : par milliard de pas, le
+  progrès ralentit (estimé à partir de deux paires, non ajusté).
+- `long_s0` reste saturé (+724, IC chevauchant +742 de 18B) : il ne départage plus rien.
+- Le test contre l'aléatoire n'a pas été refait : il est saturé depuis 13B.
